@@ -228,6 +228,13 @@ merge. For example:
 
 ### General rules
 
+Naming of the global config folder:
+
+- If `XDG_CONFIG_HOME` is unset or points to `$HOME`, the folder is
+  `$HOME/.mfleet`, with a dot.
+- If it points somewhere like `$HOME/.config`, the folder is
+  `$XDG_CONFIG_HOME/mfleet`, without a dot.
+
 The user agrees with what Atlas and agent-fleet both do:
 
 - unknown or misspelled config keys are errors;

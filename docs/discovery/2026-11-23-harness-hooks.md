@@ -39,6 +39,106 @@ Claude or Codex desktop apps, or a plain terminal.
   only the harness: Claude Code, Codex, or Pi.
 - Less tool-call output (mainly Bash) in the agent's context.
 
+## Hooks the user needs
+
+1. **Re-inject the orchestrator skill.** On session start and after
+   compaction, re-inject the orchestrator skill into orchestration
+   sessions.
+2. **Session status.** Update the session status when an agent's turn
+   ends, so `mfleet` knows whether an agent is waiting, idle, working, or
+   done, similar to what herdr or `herdr-code` does.
+3. **Stats.** Collect metrics:
+   - token usage per host, project, and session;
+   - skill and connector usage;
+   - raw metrics that might give insights later, for uses not known yet.
+     For example, collect the same metrics that
+     [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) collects.
+
+   Harnesses delete old session transcripts
+   (`project/<name>/<session-id>.jsonl`) under their retention policy. The
+   stats stay in `mfleet`'s own database after that. The idea is SQLite,
+   e.g. `stats.db` in the global config folder (see the
+   [overview](2026-11-23-mfleet-overview.md) for how that folder is named).
+
+### What CLIProxyAPI collects
+
+From DeepWiki, for reference. CLIProxyAPI is a proxy in front of model
+APIs. Its README says built-in usage statistics were removed in v6.10.0.
+Its in-memory aggregates are off by default. Each request's usage record
+still goes to plugins, with these fields:
+
+- IDs: request, trace, selection, session, and parent session;
+- routing: provider, base URL, executor type, model, alias, response
+  model;
+- auth: API key, native-key flag, access provider, auth ID, index, and
+  type;
+- request: source, reasoning effort, service tier, generate and stream
+  flags;
+- timing: requested-at timestamp, latency, time to first token;
+- result: failed flag, failure HTTP status and body, response headers;
+- tokens: input, output, reasoning, cached, cache read, cache creation,
+  total; optionally cache-creation counts by TTL, input by kind (text,
+  image, audio, video, file), cached input by kind (text, image, audio),
+  and output by kind (text, image, audio).
+
+Its management API (`GET /v0/management/api-key-usage`) only reports
+success and failure counts and recent request buckets per provider and
+API key. Durable history comes from external tools such as CPA Usage
+Keeper, which syncs to SQLite.
+
+### What cpamp collects
+
+The user views CLIProxyAPI's token statistics with
+[cpamp](https://github.com/cpamp-hq/cpamp) ("CPA Manager Plus"). DeepWiki
+has no index for it, so a sub-agent read the code. Reference only.
+
+cpamp collects and stores stats itself (in its "Full Mode"; a
+"Lightweight Panel" mode has no service and no database). It is a Go
+server plus a React and TypeScript web UI with ECharts.
+
+How it gets data: it drains CLIProxyAPI's usage queue, using the Redis
+protocol (subscribe or pop) on CLIProxyAPI's port, or HTTP polling of
+`GET /v0/management/usage-queue?count=N`, authenticated with the CPA
+management key. It also reads CLIProxyAPI's config, API keys, and auth
+files, and probes provider quotas for Codex and xAI. No log parsing, no
+plugin.
+
+Storage: local SQLite (`usage.sqlite`, WAL mode). The raw table
+`usage_events` has one row per request, including the raw JSON. Workers
+build hourly and daily rollups from it. Request history can be exported
+and imported as JSONL, and old events can be archived.
+
+Fields per request:
+
+- IDs: request ID, event hash, timestamp, session ID, parent session ID;
+- routing: provider, executor type, model (requested, resolved,
+  response), endpoint, method, path;
+- auth: auth type and index, source, API key hash, and account,
+  credential, and project details;
+- client: IP and user agent (for monitoring only);
+- request: stream and generate flags, reasoning effort, service tier,
+  cache input mode;
+- tokens: input, output, reasoning, cached, cache read, cache creation,
+  total, plus normalized uncached and total input;
+- timing: latency, time to first token;
+- result: failed flag, failure status code, summary, and body;
+- from response headers: quota recovery time, quota used percent, plan
+  type, error kind and code, trace ID.
+
+Aggregates: hourly and daily, by model, billing model, service tier, and
+failure. Each holds call counts, success and failure counts, the token
+types above, a split for long-context calls (over 272k input tokens),
+latency sums, and zero-token calls. Views cover account, credential, API
+key (with aliases), project, channel, and time range.
+
+Cost is estimated from model prices synced from models.dev, with LiteLLM
+and OpenRouter as fallbacks and local overrides. Prices cover service
+tiers and long-context tiers.
+
+It also shows Codex and xAI quota windows, resets, and forecasts,
+credential health checks, quota cooldowns, and a queue of suggested
+account actions.
+
 ## Ideas
 
 - Maybe a `mfleet hooks` subcommand, registered in each harness's settings
