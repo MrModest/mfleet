@@ -39,6 +39,7 @@ In the end it should work, and be easy to maintain and improve.
 | Skills | `mfleet skills` | [Skills](2026-11-23-skills.md) |
 | Code index | `mfleet index` | [Code index](2026-11-23-code-index.md) |
 | Event log (reference) | | [Event log, as agent-fleet does it](2026-11-23-event-log-reference.md) |
+| Metrics events, status line | `mfleet statusline claude` | [Metrics as raw events from harness hooks](2026-12-07-metrics-events.md) |
 | Doctor | `mfleet doctor` | this note |
 
 All subcommand names are ideas.

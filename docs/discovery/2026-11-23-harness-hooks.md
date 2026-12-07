@@ -59,6 +59,8 @@ Claude or Codex desktop apps, or a plain terminal.
    stats stay in `mfleet`'s own database after that. The idea is SQLite,
    e.g. `stats.db` in the global config folder (see the
    [overview](2026-11-23-mfleet-overview.md) for how that folder is named).
+   Which events to collect, and what each harness supports, is in
+   [Metrics as raw events from harness hooks](2026-12-07-metrics-events.md).
 
 ### What CLIProxyAPI collects
 
