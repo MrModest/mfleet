@@ -45,11 +45,12 @@ All subcommand names are ideas.
 
 ## Config
 
-Rough sketch of the config layout:
+Rough sketch of the global config layout:
 
 ```
-~/.config/mfleet/
+$XDG_CONFIG_HOME/mfleet/       # the synced repo
 ├── config.yml
+├── host.yml                   # untracked (git-ignored)
 ├── connectors/
 │   ├── atlassian.yml
 │   ├── slack.yml
@@ -59,15 +60,173 @@ Rough sketch of the config layout:
 │   ├── pr-creator.md
 │   └── web-ui-tester.md
 ├── skills/
-│   ├── matt-pocock/
+│   ├── mattpocock/
 │   │   └── wayfinder/
 │   │       └── SKILL.md
 │   └── delivery-hero/
-└── secrets.sops.yml
+├── secrets.sops.yml
+├── secrets.work.sops.yml
+└── secrets.personal.sops.yml
 ```
 
 Agent files are Markdown with frontmatter (see
 [Agents, sessions, and roles](2026-11-23-agents-sessions-and-roles.md)).
+
+What the user wants from config:
+
+- One big registry of all their connectors and tools, skills, hooks, and
+  agents, kept as one repo they can sync between machines.
+- A way to say which of those agents, skills, and hooks apply to a
+  particular host.
+
+### Profiles and the host file
+
+The global `config.yml` is synced. It lists what is available everywhere
+and defines profiles. A profile lists skills, connectors, hooks, and
+agents.
+
+`host.yml` sits next to it in `$XDG_CONFIG_HOME/mfleet/`, is git-ignored,
+and holds only host-specific info: the host alias and the list of active
+profiles.
+
+When a host has several active profiles, they are merged. This lets the
+user keep a `base` profile with what works on several hosts and stack
+more specific profiles on top, for example:
+
+- `[base, base-personal, macbook-personal]`
+- `[base, base-work, sandbox-vm-work]`
+
+A list of active profiles covers sharing between profiles, so profiles
+don't need to extend each other.
+
+```yaml
+# config.yml (synced)
+version: 1
+
+skills:
+  - humanise                 # available on all hosts and in all profiles
+  - orchestrator-meta-skill  # common behavioural patterns; each project or
+                             # profile may want its own tailored orchestrator
+                             # skill that reuses them
+
+profiles:
+  - name: homelab
+    skills:
+      - homelab/infra
+      - superpower/brainstorming
+      - mattpocock/grill-me
+    connectors:
+      - home-assistant-mcp
+      - gh-proxy
+      - obsidian-mcp
+    hooks:
+      - ...
+    agents:
+      - orchestrator
+      - deployer
+  - name: work
+    connectors:
+      - atlassian
+    skills:
+      - company-name/aws-k8s-infra
+  - name: finance
+    connectors:
+      - ynab-mcp
+```
+
+```yaml
+# host.yml (untracked)
+version: 1
+
+host:
+  alias: work-laptop
+
+active-profiles: [base, base-work, sandbox-vm-work]
+```
+
+Skill names use the `mattpocock` spelling everywhere.
+
+### Project config
+
+```
+<project-root>/.mfleet/        # committed with the repo
+├── config.yml
+├── connectors/
+│   └── *.yml
+└── secrets.sops.yml
+```
+
+`<project-root>/.mfleet/` is committed with the repo, like the
+project-scoped `.claude`, `.pi`, `.codex`, and `.agents` folders. Its
+`config.yml` declares skills, connectors, or hooks local to the project.
+
+A project can define its own connectors in
+`<project-root>/.mfleet/connectors/*.yml`, with their secrets in
+`<project-root>/.mfleet/secrets.sops.yml`, and its own skills, for things
+not needed globally. Example: the project offers an MCP server. To test
+its tools during development, the user defines a custom connector that
+points to `localhost:<dev port>/mcp`.
+
+The `mfleet` CLI knows which folder it runs in and takes that project's
+config into account.
+
+A project doesn't define or pick a profile. Needing a profile per project
+would mean more profiles to manage. The CLI merges the project config with
+the host's active profiles, the same way as if it were one more profile.
+
+### Excluding items (maybe later)
+
+The user might later add an `exclude` property that mirrors the profile
+fields. Profiles are applied in the order listed in `active-profiles`, and
+order matters:
+
+```yaml
+# config.yml
+profiles:
+  - name: base-work
+    skills:
+      - work/aws-infra
+  - name: work-private-tools
+    exclude:
+      skills:
+        - work/aws-infra
+    skills:
+      - work/golang-codestyle
+
+# host.yml
+active-profiles: [base-work, work-private-tools]
+```
+
+- `base-work` adds `work/aws-infra`.
+- Merging `work-private-tools` alone wouldn't remove it, but its explicit
+  `exclude` does.
+- With `[base-work, work-private-tools, base-work]`, the skill comes back:
+  the second `base-work` overrides the earlier `exclude`.
+
+### Secrets per profile
+
+`secrets.sops.yml` holds secrets for every profile.
+`secrets.<profile-name>.sops.yml` holds secrets for one profile, and they
+merge. For example:
+
+- Secrets for the `atlassian` connector live only in
+  `secrets.work.sops.yml`, because the user doesn't use Jira in personal
+  projects.
+- `secrets.personal.sops.yml` and `secrets.work.sops.yml` each hold their
+  own `grafana` secrets, so each profile connects to its own Grafana. For
+  the agent it is the same `mfleet connect grafana ...` in either session.
+
+### What doesn't need to be in `mfleet` config
+
+- Harness preferences, such as default model or effort level. These stay
+  in each harness's own config. The user sees nothing about harnesses
+  that would need to differ between hosts.
+- A default model per role. Agent files cover this: even the
+  orchestrator is an agent file, `agents/orchestrator.md`.
+- An env var to pick profiles for a session, such as `MFLEET_PROFILES`.
+  The user doesn't see a need for it yet.
+
+### General rules
 
 The user agrees with what Atlas and agent-fleet both do:
 
@@ -76,15 +235,10 @@ The user agrees with what Atlas and agent-fleet both do:
   Linux and macOS);
 - an env var can point to another config folder.
 
-How config is layered is not decided. Two ideas:
-
-- A fixed hierarchy where each level overrides the previous one: global,
-  then machine, then repo. The user isn't sure where harness-specific
-  config fits in it. (In agent-fleet, a repo's own config replaces the
-  machine config entirely instead of merging with it.)
-- Profiles that can be combined and merged, instead of a fixed hierarchy.
-  In agent-fleet a profile names a harness, its arguments, env vars to
-  remove, and so on. The user doesn't know yet how this would look.
+Profiles replace the earlier idea of a fixed global, machine, and repo
+hierarchy. (In agent-fleet, a repo's own config replaces the machine
+config entirely instead of merging with it, and a profile names a
+harness, its arguments, env vars to remove, and so on.)
 
 ## A long-running server on each machine
 
@@ -154,5 +308,5 @@ recorded as reference in the notes, not as decisions.
 ## Open questions
 
 - What should the tool look like overall? The user doesn't know yet.
-- How config is layered: fixed hierarchy or profiles, and where
-  harness-specific config goes.
+- How merging works when profiles or the project config disagree, for
+  example two entries for the same connector.

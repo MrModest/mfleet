@@ -51,6 +51,19 @@ placeholders like `@@NAME@@`, `@@TASK@@`, and `@@BRANCH@@`, filled in at
 spawn. agent-fleet refuses to spawn if a placeholder has no value.
 `mfleet`'s placeholder syntax isn't decided.
 
+An agent file also declares the skills and hooks the agent gets. Any
+session can be turned into an agent of a given type, including the
+orchestrator (`agents/orchestrator.md`). To make a new session an
+orchestrator session, the user could run one of:
+
+```
+/mfleet-agents-init orchestrator     # inside the session
+mfleet agents init orchestrator      # starts the harness
+```
+
+Either way the session gets the skills and hooks declared in
+`agents/orchestrator.md`.
+
 ## Spawning and lifecycle
 
 Spawning from a running session:

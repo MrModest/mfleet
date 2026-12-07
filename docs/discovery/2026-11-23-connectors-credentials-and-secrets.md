@@ -57,6 +57,9 @@ Connectors:
 - Connectors are declared as files, for example
   `~/.config/mfleet/connectors/grafana.yml` (see the config layout in the
   [overview](2026-11-23-mfleet-overview.md)).
+- A connector specific to one project lives in
+  `<project-root>/.mfleet/connectors/*.yml`, with its secrets in
+  `<project-root>/.mfleet/secrets.sops.yml`.
 - Connectors for specific platforms, with filtering for searching: eBay,
   idealo, ImmoScout24, immowelt, and so on.
 - Set aside: configuring every MCP server and every credentialed CLI tool
