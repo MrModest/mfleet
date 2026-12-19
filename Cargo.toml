@@ -29,4 +29,4 @@ strip = "symbols"
 lto = true
 codegen-units = 1
 panic = "abort"
-opt-level = "z"
+opt-level = "s"
