@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs, io,
     path::Path,
     process::{Output, Stdio},
 };
@@ -107,6 +107,14 @@ impl ServerHandler for TestServer {
                 ];
                 result
             }
+            "two_blocks" => {
+                CallToolResult::success(vec![ContentBlock::text("a"), ContentBlock::text("b")])
+            }
+            "structured" => {
+                let mut result = CallToolResult::structured(json!({"ready": true}));
+                result.content.clear();
+                result
+            }
             "fail" => CallToolResult::error(vec![ContentBlock::text("tool failed\n")]),
             _ => return Err(ErrorData::invalid_params("unknown tool", None)),
         };
@@ -158,6 +166,11 @@ async fn invalid_connector_names_the_file() {
     let config = tempfile::tempdir().unwrap();
     write_connector(
         config.path(),
+        "valid",
+        "type: mcp\nurl: http://127.0.0.1:0/mcp\n",
+    );
+    write_connector(
+        config.path(),
         "broken",
         "type: mcp\nurl: https://example.com\nunexpected: true\n",
     );
@@ -166,6 +179,26 @@ async fn invalid_connector_names_the_file() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("broken.yml"), "{stderr}");
     assert!(stderr.contains("unexpected"), "{stderr}");
+}
+
+#[test]
+fn load_rejects_names_pointing_outside_connectors() {
+    let config = tempfile::tempdir().unwrap();
+    let outside = config.path().join("outside");
+    fs::create_dir(config.path().join("connectors")).unwrap();
+    fs::write(
+        outside.with_extension("yml"),
+        "type: mcp\nurl: https://example.com/mcp\n",
+    )
+    .unwrap();
+
+    for name in ["../outside", outside.to_str().unwrap()] {
+        assert!(
+            mfleet_connectors::load(config.path(), name)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -241,6 +274,36 @@ async fn unreachable_connector_reports_config_and_exits_four() {
     let output = run(&config, &["show", "offline"], None, 4).await;
     assert!(String::from_utf8_lossy(&output.stdout).contains("Reachable: no"));
     assert!(!output.stderr.is_empty());
+
+    let help = run(&config, &["call", "offline", "echo", "--help"], None, 4).await;
+    assert!(help.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&help.stderr).contains("could not connect"));
+}
+
+#[tokio::test]
+async fn closed_stdout_exits_quietly() {
+    let config = serve().await;
+    for args in [
+        &["list"][..],
+        &["show", "test"][..],
+        &["call", "test", "echo", "--help"][..],
+        &["call", "test", "two_blocks", "{}"][..],
+        &["call", "test", "echo", PAYLOAD, "--json"][..],
+    ] {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_mfleet"))
+            .env("MFLEET_CONFIG_DIR", config.path())
+            .env("NO_PROXY", "127.0.0.1")
+            .arg("connector")
+            .args(args)
+            .stdout(writer)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}\n{output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}\n{output:?}");
+    }
 }
 
 #[tokio::test]
@@ -267,7 +330,7 @@ async fn show_prints_configuration_and_first_line_of_description() {
 async fn call_with_inline_payload_preserves_text_and_notes_non_text() {
     let config = serve().await;
     let output = run(&config, &["call", "test", "echo", PAYLOAD], None, 0).await;
-    assert_eq!(output.stdout, MESSAGE.as_bytes());
+    assert_eq!(output.stdout, format!("{MESSAGE}\n").as_bytes());
     assert_eq!(output.stderr, b"[image, 4 base64 bytes]\n");
 }
 
@@ -275,7 +338,21 @@ async fn call_with_inline_payload_preserves_text_and_notes_non_text() {
 async fn call_can_read_payload_from_stdin() {
     let config = serve().await;
     let output = run(&config, &["call", "test", "echo", "-"], Some(PAYLOAD), 0).await;
-    assert_eq!(output.stdout, MESSAGE.as_bytes());
+    assert_eq!(output.stdout, format!("{MESSAGE}\n").as_bytes());
+}
+
+#[tokio::test]
+async fn call_separates_text_blocks_and_ends_with_a_newline() {
+    let config = serve().await;
+    let output = run(&config, &["call", "test", "two_blocks", "{}"], None, 0).await;
+    assert_eq!(output.stdout, b"a\nb\n");
+}
+
+#[tokio::test]
+async fn call_prints_structured_only_results_as_pretty_json() {
+    let config = serve().await;
+    let output = run(&config, &["call", "test", "structured", "{}"], None, 0).await;
+    assert_eq!(output.stdout, b"{\n  \"ready\": true\n}\n");
 }
 
 #[tokio::test]
@@ -302,7 +379,13 @@ async fn json_prints_the_mcp_result() {
 #[tokio::test]
 async fn tool_help_fetches_the_full_description_and_schema() {
     let config = serve().await;
-    let output = run(&config, &["call", "test", "echo", "--help"], None, 0).await;
+    let output = run(
+        &config,
+        &["call", "test", "echo", PAYLOAD, "--json", "--help"],
+        None,
+        0,
+    )
+    .await;
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Echo a message.\nThe full description has a second line."));
     let (_, schema) = stdout.split_once("Input schema:\n").unwrap();
@@ -312,11 +395,20 @@ async fn tool_help_fetches_the_full_description_and_schema() {
 }
 
 #[tokio::test]
+async fn tool_help_reports_unknown_tools_as_usage_errors() {
+    let config = serve().await;
+    let output = run(&config, &["call", "test", "nope", "--help"], None, 2).await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"error: unknown tool \"nope\"\n");
+}
+
+#[tokio::test]
 async fn call_help_without_a_tool_shows_usage() {
     let output = run(&tempfile::tempdir().unwrap(), &["call", "--help"], None, 0).await;
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Usage: mfleet connector call"), "{stdout}");
     assert!(stdout.contains("--json"), "{stdout}");
+    assert!(stdout.contains("A tool call requires NAME, TOOL, and PAYLOAD."));
 }
 
 #[tokio::test]
@@ -324,6 +416,10 @@ async fn tool_error_preserves_output_and_exits_one() {
     let config = serve().await;
     let output = run(&config, &["call", "test", "fail", "{}"], None, 1).await;
     assert_eq!(output.stdout, b"tool failed\n");
+
+    let json = run(&config, &["call", "test", "fail", "{}", "--json"], None, 1).await;
+    let result: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(result["isError"], true);
 }
 
 #[tokio::test]

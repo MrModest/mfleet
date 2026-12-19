@@ -3,7 +3,7 @@ pub mod mcp;
 use std::{
     ffi::OsStr,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -30,27 +30,36 @@ enum ConnectorType {
     Mcp,
 }
 
-/// Loads the named connector from the configuration directory's connectors folder.
-pub fn load(config_dir: &Path, name: &str) -> Result<Connector> {
+/// Loads the named connector, returning None when it is absent.
+pub fn load(config_dir: &Path, name: &str) -> Result<Option<Connector>> {
     let filename = format!("{name}.yml");
-    if name.is_empty() || Path::new(&filename).file_name() != Some(OsStr::new(&filename)) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("unknown connector {name:?}"),
-        )
-        .into());
+    let mut components = Path::new(&filename).components();
+    if name.is_empty()
+        || !matches!(components.next(), Some(Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Ok(None);
     }
     let path = config_dir.join("connectors").join(filename);
-    let data = fs::read_to_string(&path)
-        .with_context(|| format!("reading connector {name:?} ({})", path.display()))?;
-    parse(path, &data)
+    let data = match fs::read_to_string(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading connector {name:?} ({})", path.display()));
+        }
+    };
+    parse(path, &data).map(Some)
 }
 
 /// Lists and validates all configured connectors without contacting their servers.
+/// Returns an error before yielding any names if a connector file cannot be loaded.
 pub fn list(config_dir: &Path) -> Result<Vec<String>> {
-    let names = list_names(&config_dir.join("connectors"))?;
+    let directory = config_dir.join("connectors");
+    let names = list_names(&directory)?;
     for name in &names {
-        load(config_dir, name)?;
+        load(config_dir, name)?
+            .with_context(|| format!("connector {name:?} not found in {}", directory.display()))?;
     }
     Ok(names)
 }

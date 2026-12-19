@@ -14,6 +14,8 @@ use mfleet_connectors::{
     mcp::{CallToolResult, ContentBlock, JsonObject, McpClient},
 };
 
+use super::{CliResult, Failure, ResultExt};
+
 #[derive(Subcommand)]
 pub enum Command {
     /// List configured connectors.
@@ -21,17 +23,20 @@ pub enum Command {
     /// Show a connector's configuration, reachability, and tools.
     Show { name: String },
     /// Call a connector tool.
-    #[command(disable_help_flag = true)]
+    #[command(
+        disable_help_flag = true,
+        after_help = "A tool call requires NAME, TOOL, and PAYLOAD. Use NAME TOOL --help to inspect a tool."
+    )]
     Call {
         #[arg(required_unless_present = "help")]
         name: Option<String>,
         #[arg(required_unless_present = "help")]
         tool: Option<String>,
         /// A JSON object, or - to read the object from stdin.
-        #[arg(required_unless_present = "help", conflicts_with = "help")]
+        #[arg(required_unless_present = "help")]
         payload: Option<String>,
         /// Print the MCP result as JSON.
-        #[arg(long, conflicts_with = "help")]
+        #[arg(long)]
         json: bool,
         /// Show help for the selected tool.
         #[arg(short, long)]
@@ -39,24 +44,15 @@ pub enum Command {
     },
 }
 
-pub enum Failure {
-    Operation = 1,
-    Usage = 2,
-    Config = 3,
-    Connection = 4,
-}
-
-type CliResult<T> = Result<T, (Failure, anyhow::Error)>;
-
 pub fn run(command: Command) -> CliResult<ExitCode> {
     match command {
         Command::List => {
-            let names = mfleet_connectors::list(&config_dir()?)
-                .map_err(|error| (Failure::Config, error))?;
+            let names = mfleet_connectors::list(&config_dir()?).code(Failure::Config)?;
             let mut stdout = io::stdout().lock();
             for name in names {
-                writeln!(stdout, "{name}").map_err(|error| (Failure::Operation, error.into()))?;
+                writeln!(stdout, "{name}").code(Failure::Operation)?;
             }
+            stdout.flush().code(Failure::Operation)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Show { name } => {
@@ -79,7 +75,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
                 .and_then(|connector| connector.find_subcommand_mut("call"))
                 .expect("call is a connector subcommand")
                 .print_long_help()
-                .map_err(|error| (Failure::Operation, error.into()))?;
+                .code(Failure::Operation)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Call {
@@ -89,7 +85,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             json,
             help: false,
         } => {
-            let args = parse_payload(payload).map_err(|error| (Failure::Usage, error))?;
+            let args = parse_payload(payload).code(Failure::Usage)?;
             let connector = load(&name)?;
             run_network(call(&connector, tool, args, json))
         }
@@ -111,26 +107,20 @@ fn config_dir() -> CliResult<PathBuf> {
 
 fn load(name: &str) -> CliResult<Connector> {
     let config_dir = config_dir()?;
-    let result = mfleet_connectors::load(&config_dir, name);
-    if let Err(error) = &result
-        && error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
-    {
-        let directory = config_dir.join("connectors");
-        let names =
-            mfleet_connectors::list_names(&directory).map_err(|error| (Failure::Config, error))?;
-        let configured = if names.is_empty() {
-            format!("none (add files to {})", directory.display())
-        } else {
-            names.join(", ")
-        };
-        return Err((
-            Failure::Config,
-            anyhow!("connector {name:?} not found\n  configured: {configured}"),
-        ));
+    if let Some(connector) = mfleet_connectors::load(&config_dir, name).code(Failure::Config)? {
+        return Ok(connector);
     }
-    result.map_err(|error| (Failure::Config, error))
+    let directory = config_dir.join("connectors");
+    let names = mfleet_connectors::list_names(&directory).code(Failure::Config)?;
+    let configured = if names.is_empty() {
+        format!("none (add files to {})", directory.display())
+    } else {
+        names.join(", ")
+    };
+    Err((
+        Failure::Config,
+        anyhow!("connector {name:?} not found\n  configured: {configured}"),
+    ))
 }
 
 fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
@@ -138,7 +128,7 @@ fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T>
         .enable_all()
         .build()
         .context("could not start the network runtime")
-        .map_err(|error| (Failure::Operation, error))?;
+        .code(Failure::Operation)?;
     runtime.block_on(operation)
 }
 
@@ -157,49 +147,59 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
 }
 
 async fn show(connector: &Connector) -> CliResult<ExitCode> {
-    println!("File: {}", connector.path.display());
-    println!("Type: mcp");
-    println!("URL: {}", connector.url);
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "File: {}", connector.path.display()).code(Failure::Operation)?;
+    writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
+    writeln!(stdout, "URL: {}", connector.url).code(Failure::Operation)?;
     let client = McpClient::connect(&connector.url).await;
-    println!("Reachable: {}", if client.is_ok() { "yes" } else { "no" });
-    let client = client.map_err(|error| (Failure::Connection, error))?;
+    writeln!(
+        stdout,
+        "Reachable: {}",
+        if client.is_ok() { "yes" } else { "no" }
+    )
+    .code(Failure::Operation)?;
+    let client = client.code(Failure::Connection)?;
     let tools = client.list_tools().await;
     client.close().await;
-    let tools = tools.map_err(|error| (Failure::Connection, error))?;
+    let tools = tools.code(Failure::Connection)?;
 
-    println!("Tools:");
+    writeln!(stdout, "Tools:").code(Failure::Operation)?;
     for tool in tools {
         let summary = tool
             .description
             .as_deref()
             .and_then(|description| description.lines().next());
         match summary {
-            Some(summary) if !summary.is_empty() => println!("  {}  {summary}", tool.name),
-            _ => println!("  {}", tool.name),
+            Some(summary) if !summary.is_empty() => writeln!(stdout, "  {}  {summary}", tool.name),
+            _ => writeln!(stdout, "  {}", tool.name),
         }
+        .code(Failure::Operation)?;
     }
+    stdout.flush().code(Failure::Operation)?;
     Ok(ExitCode::SUCCESS)
 }
 
 async fn help_for_tool(connector: &Connector, name: &str) -> CliResult<ExitCode> {
     let client = McpClient::connect(&connector.url)
         .await
-        .map_err(|error| (Failure::Connection, error))?;
+        .code(Failure::Connection)?;
     let tools = client.list_tools().await;
     client.close().await;
     let tool = tools
-        .map_err(|error| (Failure::Connection, error))?
+        .code(Failure::Connection)?
         .into_iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| (Failure::Usage, anyhow!("unknown tool {name:?}")))?;
-    let schema = serde_json::to_string_pretty(tool.input_schema.as_ref())
-        .map_err(|error| (Failure::Operation, error.into()))?;
+    let schema =
+        serde_json::to_string_pretty(tool.input_schema.as_ref()).code(Failure::Operation)?;
 
-    println!("{}", tool.name);
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", tool.name).code(Failure::Operation)?;
     if let Some(description) = tool.description {
-        println!("\n{description}");
+        writeln!(stdout, "\n{description}").code(Failure::Operation)?;
     }
-    println!("\nInput schema:\n{schema}");
+    writeln!(stdout, "\nInput schema:\n{schema}").code(Failure::Operation)?;
+    stdout.flush().code(Failure::Operation)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -211,11 +211,11 @@ async fn call(
 ) -> CliResult<ExitCode> {
     let client = McpClient::connect(&connector.url)
         .await
-        .map_err(|error| (Failure::Connection, error))?;
+        .code(Failure::Connection)?;
     let result = client.call_tool(tool, args).await;
     client.close().await;
-    let result = result.map_err(|error| (Failure::Connection, error))?;
-    write_result(&result, json).map_err(|error| (Failure::Operation, error))?;
+    let result = result.code(Failure::Connection)?;
+    write_result(&result, json).code(Failure::Operation)?;
     Ok(if result.is_error == Some(true) {
         ExitCode::FAILURE
     } else {
@@ -223,17 +223,31 @@ async fn call(
     })
 }
 
-fn write_result(result: &CallToolResult, json: bool) -> Result<()> {
+fn write_result(result: &CallToolResult, json: bool) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     if json {
         serde_json::to_writer(&mut stdout, result)?;
         writeln!(stdout)?;
-        return Ok(());
+        return stdout.flush();
+    }
+    if result.content.is_empty()
+        && let Some(content) = &result.structured_content
+    {
+        serde_json::to_writer_pretty(&mut stdout, content)?;
+        writeln!(stdout)?;
+        return stdout.flush();
     }
 
+    let mut needs_newline = false;
     for block in &result.content {
         match block {
-            ContentBlock::Text(content) => stdout.write_all(content.text.as_bytes())?,
+            ContentBlock::Text(content) => {
+                if needs_newline {
+                    writeln!(stdout)?;
+                }
+                stdout.write_all(content.text.as_bytes())?;
+                needs_newline = !content.text.ends_with('\n');
+            }
             ContentBlock::Image(content) => {
                 eprintln!("[image, {} base64 bytes]", content.data.len())
             }
@@ -245,6 +259,8 @@ fn write_result(result: &CallToolResult, json: bool) -> Result<()> {
             _ => eprintln!("[non-text content]"),
         }
     }
-    stdout.flush()?;
-    Ok(())
+    if needs_newline {
+        writeln!(stdout)?;
+    }
+    stdout.flush()
 }
