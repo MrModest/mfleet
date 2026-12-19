@@ -2,14 +2,24 @@ use std::{
     fs, io,
     path::Path,
     process::{Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use axum::Router;
+use axum::{
+    Router,
+    extract::Request,
+    http::Method,
+    middleware::{self, Next},
+};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        DiscoverRequestMethod, DiscoverResult, ListToolsResult, PaginatedRequestParams,
+        ProtocolVersion, Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -33,12 +43,18 @@ fn write_connector(config: &Path, name: &str, yaml: &str) {
     fs::write(dir.join(format!("{name}.yml")), yaml).unwrap();
 }
 
-async fn run(config: &TempDir, args: &[&str], input: Option<&str>, code: i32) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mfleet"))
+fn connector_command(config: &TempDir, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mfleet"));
+    command
         .env("MFLEET_CONFIG_DIR", config.path())
         .env("NO_PROXY", "127.0.0.1")
         .arg("connector")
-        .args(args)
+        .args(args);
+    command
+}
+
+async fn run(config: &TempDir, args: &[&str], input: Option<&str>, code: i32) -> Output {
+    let mut child = connector_command(config, args)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -110,6 +126,11 @@ impl ServerHandler for TestServer {
             "two_blocks" => {
                 CallToolResult::success(vec![ContentBlock::text("a"), ContentBlock::text("b")])
             }
+            "non_text" => CallToolResult::success(vec![
+                ContentBlock::audio("YWJj", "audio/wav"),
+                ContentBlock::resource(ResourceContents::text("embedded text", "test://embedded")),
+                ContentBlock::resource_link(Resource::new("test://linked", "linked resource")),
+            ]),
             "structured" => {
                 let mut result = CallToolResult::structured(json!({"ready": true}));
                 result.content.clear();
@@ -123,6 +144,15 @@ impl ServerHandler for TestServer {
 }
 
 async fn serve() -> TempDir {
+    let service = StreamableHttpService::new(
+        || Ok(TestServer),
+        LocalSessionManager::default().into(),
+        Default::default(),
+    );
+    serve_app(Router::new().nest_service("/mcp", service)).await
+}
+
+async fn serve_app(app: Router) -> TempDir {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = tempfile::tempdir().unwrap();
     write_connector(
@@ -133,12 +163,6 @@ async fn serve() -> TempDir {
             listener.local_addr().unwrap()
         ),
     );
-    let service = StreamableHttpService::new(
-        || Ok(TestServer),
-        LocalSessionManager::default().into(),
-        Default::default(),
-    );
-    let app = Router::new().nest_service("/mcp", service);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     config
 }
@@ -162,6 +186,21 @@ async fn list_with_no_connectors_is_empty() {
 }
 
 #[tokio::test]
+async fn list_reports_a_connector_directory_read_error() {
+    let config = tempfile::tempdir().unwrap();
+    let directory = config.path().join("connectors");
+    fs::write(&directory, "").unwrap();
+
+    let output = run(&config, &["list"], None, 3).await;
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(&format!("error: reading {}:", directory.display())),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn invalid_connector_names_the_file() {
     let config = tempfile::tempdir().unwrap();
     write_connector(
@@ -182,21 +221,21 @@ async fn invalid_connector_names_the_file() {
 }
 
 #[test]
-fn load_rejects_names_pointing_outside_connectors() {
+fn load_rejects_multi_component_and_absolute_names() {
     let config = tempfile::tempdir().unwrap();
-    let outside = config.path().join("outside");
-    fs::create_dir(config.path().join("connectors")).unwrap();
-    fs::write(
-        outside.with_extension("yml"),
-        "type: mcp\nurl: https://example.com/mcp\n",
-    )
-    .unwrap();
+    let outside = config.path().join("x");
+    let subdirectory = config.path().join("connectors/sub");
+    fs::create_dir_all(&subdirectory).unwrap();
+    let yaml = "type: mcp\nurl: https://example.com/mcp\n";
+    fs::write(outside.with_extension("yml"), yaml).unwrap();
+    fs::write(subdirectory.join("x.yml"), yaml).unwrap();
 
-    for name in ["../outside", outside.to_str().unwrap()] {
+    for name in ["../x", "sub/x", "sub/../../x", outside.to_str().unwrap()] {
         assert!(
             mfleet_connectors::load(config.path(), name)
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "loaded connector {name:?}"
         );
     }
 }
@@ -292,18 +331,47 @@ async fn closed_stdout_exits_quietly() {
     ] {
         let (reader, writer) = io::pipe().unwrap();
         drop(reader);
-        let output = Command::new(env!("CARGO_BIN_EXE_mfleet"))
-            .env("MFLEET_CONFIG_DIR", config.path())
-            .env("NO_PROXY", "127.0.0.1")
-            .arg("connector")
-            .args(args)
+        // Tokio's output() would replace the closed pipe with a new one.
+        let output = connector_command(&config, args)
             .stdout(writer)
-            .output()
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
             .await
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{args:?}\n{output:?}");
         assert!(output.stderr.is_empty(), "{args:?}\n{output:?}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn other_stdout_write_errors_are_reported() {
+    let config = tempfile::tempdir().unwrap();
+    write_connector(
+        config.path(),
+        "test",
+        "type: mcp\nurl: http://127.0.0.1:0/mcp\n",
+    );
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+
+    let output = connector_command(&config, &["list"])
+        .env("LC_ALL", "C")
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("error: No space left on device"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
@@ -353,6 +421,61 @@ async fn call_prints_structured_only_results_as_pretty_json() {
     let config = serve().await;
     let output = run(&config, &["call", "test", "structured", "{}"], None, 0).await;
     assert_eq!(output.stdout, b"{\n  \"ready\": true\n}\n");
+}
+
+#[tokio::test]
+async fn call_reports_audio_and_resource_content() {
+    let config = serve().await;
+    let output = run(&config, &["call", "test", "non_text", "{}"], None, 0).await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"[audio, 4 base64 bytes]\n[embedded resource]\n[resource link: test://linked]\n"
+    );
+}
+
+struct SessionServer;
+
+impl ServerHandler for SessionServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    }
+
+    async fn discover(&self, _: RequestContext<RoleServer>) -> Result<DiscoverResult, ErrorData> {
+        Err(ErrorData::method_not_found::<DiscoverRequestMethod>())
+    }
+}
+
+#[tokio::test]
+async fn show_terminates_its_http_session_before_exit() {
+    let service = StreamableHttpService::new(
+        || Ok(SessionServer),
+        LocalSessionManager::default().into(),
+        Default::default(),
+    );
+    let terminated = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&terminated);
+    let app = Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let observed = Arc::clone(&observed);
+            async move {
+                let delete = request.method() == Method::DELETE
+                    && request.headers().contains_key("mcp-session-id");
+                let response = next.run(request).await;
+                if delete && response.status().is_success() {
+                    observed.store(true, Ordering::Relaxed);
+                }
+                response
+            }
+        }));
+
+    let config = serve_app(app).await;
+    run(&config, &["show", "test"], None, 0).await;
+    assert!(
+        terminated.load(Ordering::Relaxed),
+        "the server received no session termination"
+    );
 }
 
 #[tokio::test]
