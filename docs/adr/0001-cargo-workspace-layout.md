@@ -29,7 +29,7 @@ mfleet/
 
 Declare `[workspace.package]`, `[workspace.dependencies]`, and `[workspace.lints]` once at the root and inherit them in members. Put the release profile in the root manifest. Commit `Cargo.lock` and mark internal crates `publish = false`.
 
-The `mfleet` binary crate is an adapter layer and owns all CLI parsing with clap. It has one `cmd/<domain>.rs` file per subcommand. Each file maps parsed arguments to plain calls into the relevant domain crate. Domain crates do not depend on clap. The owner proposed this separation independently.
+The `mfleet` binary crate is an adapter layer and owns all CLI parsing with clap. It has one `cmd/<domain>.rs` file per subcommand. Each file maps parsed arguments to plain calls into the relevant domain crate. Domain crates do not depend on clap.
 
 An `mfleet mcp` subcommand is planned. It will run a stdio MCP server that exposes mfleet operations as tools for agents without shell access. MCP is a second adapter over the same domain crates, alongside the CLI. Domain crates depend on neither clap nor MCP libraries. The MCP adapter may begin as a module in the binary and move to its own adapter crate if it grows; only the binary depends on that adapter. Any async runtime it needs starts only for the MCP subcommand, so other commands keep fast startup.
 
@@ -60,4 +60,3 @@ Each crate costs a small `Cargo.toml`, and each subcommand needs a glue file. Ca
 - jj: `jj-vcs/jj:cli/src/commands/`, `lib/Cargo.toml`, `cli/Cargo.toml`.
 - ripgrep: `BurntSushi/ripgrep:Cargo.toml`, `crates/`.
 - ruff, nushell, helix: `astral-sh/ruff:crates/`, `nushell/nushell:crates/`, `helix-editor/helix:/`.
-- Scratch check: `/tmp/mfleet-rust-layout/scratch`.
