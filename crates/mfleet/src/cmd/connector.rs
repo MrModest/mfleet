@@ -110,7 +110,27 @@ fn config_dir() -> CliResult<PathBuf> {
 }
 
 fn load(name: &str) -> CliResult<Connector> {
-    mfleet_connectors::load(&config_dir()?, name).map_err(|error| (Failure::Config, error))
+    let config_dir = config_dir()?;
+    let result = mfleet_connectors::load(&config_dir, name);
+    if let Err(error) = &result
+        && error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        let directory = config_dir.join("connectors");
+        let names =
+            mfleet_connectors::list_names(&directory).map_err(|error| (Failure::Config, error))?;
+        let configured = if names.is_empty() {
+            format!("none (add files to {})", directory.display())
+        } else {
+            names.join(", ")
+        };
+        return Err((
+            Failure::Config,
+            anyhow!("connector {name:?} not found\n  configured: {configured}"),
+        ));
+    }
+    result.map_err(|error| (Failure::Config, error))
 }
 
 fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {

@@ -170,8 +170,50 @@ async fn invalid_connector_names_the_file() {
 
 #[tokio::test]
 async fn unknown_connector_is_a_config_error() {
-    let output = run(&tempfile::tempdir().unwrap(), &["show", "missing"], None, 3).await;
-    assert!(String::from_utf8_lossy(&output.stderr).contains("missing"));
+    let config = tempfile::tempdir().unwrap();
+    for name in ["grafana", "deepwiki", "github"] {
+        write_connector(config.path(), name, "invalid connector YAML");
+    }
+    for args in [
+        &["show", "deepwki"][..],
+        &["call", "deepwki", "echo", "{}"][..],
+    ] {
+        let output = run(&config, args, None, 3).await;
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: connector \"deepwki\" not found\n  configured: deepwiki, github, grafana\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_connector_with_no_configured_names_shows_the_directory() {
+    let config = tempfile::tempdir().unwrap();
+    let output = run(&config, &["show", "deepwki"], None, 3).await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "error: connector \"deepwki\" not found\n  configured: none (add files to {})\n",
+            config.path().join("connectors").display()
+        )
+    );
+}
+
+#[tokio::test]
+async fn connector_read_error_keeps_the_file_path() {
+    let config = tempfile::tempdir().unwrap();
+    write_connector(config.path(), "broken", "");
+    let path = config.path().join("connectors/broken.yml");
+    fs::write(&path, [0xff]).unwrap();
+    let output = run(&config, &["show", "broken"], None, 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with(&format!(
+        "error: reading connector \"broken\" ({}):",
+        path.display()
+    )));
+    assert!(!stderr.contains("configured:"));
 }
 
 #[tokio::test]

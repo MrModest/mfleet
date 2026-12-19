@@ -33,10 +33,13 @@ enum ConnectorType {
 /// Loads the named connector from the configuration directory's connectors folder.
 pub fn load(config_dir: &Path, name: &str) -> Result<Connector> {
     let filename = format!("{name}.yml");
-    ensure!(
-        !name.is_empty() && Path::new(&filename).file_name() == Some(OsStr::new(&filename)),
-        "unknown connector {name:?}"
-    );
+    if name.is_empty() || Path::new(&filename).file_name() != Some(OsStr::new(&filename)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("unknown connector {name:?}"),
+        )
+        .into());
+    }
     let path = config_dir.join("connectors").join(filename);
     let data = fs::read_to_string(&path)
         .with_context(|| format!("reading connector {name:?} ({})", path.display()))?;
@@ -45,8 +48,16 @@ pub fn load(config_dir: &Path, name: &str) -> Result<Connector> {
 
 /// Lists and validates all configured connectors without contacting their servers.
 pub fn list(config_dir: &Path) -> Result<Vec<String>> {
-    let directory = config_dir.join("connectors");
-    let entries = match fs::read_dir(&directory) {
+    let names = list_names(&config_dir.join("connectors"))?;
+    for name in &names {
+        load(config_dir, name)?;
+    }
+    Ok(names)
+}
+
+/// Lists connector names from the connectors directory without opening any files.
+pub fn list_names(directory: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
@@ -66,9 +77,6 @@ pub fn list(config_dir: &Path) -> Result<Vec<String>> {
         }
     }
     names.sort_unstable();
-    for name in &names {
-        load(config_dir, name)?;
-    }
     Ok(names)
 }
 
