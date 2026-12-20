@@ -57,6 +57,14 @@ impl Template {
         })
     }
 
+    /// Returns the text before the first reference.
+    pub fn literal_prefix(&self) -> &str {
+        match self.parts.first() {
+            Some(Part::Text(text)) => text,
+            _ => "",
+        }
+    }
+
     /// Returns the value when it contains no references.
     pub fn as_literal(&self) -> Option<String> {
         let mut value = String::new();
@@ -189,6 +197,21 @@ mod tests {
             let error = Template::parse(raw).unwrap_err().to_string();
             assert!(error.contains(expected), "{raw}: {error}");
         }
+    }
+
+    #[test]
+    fn literal_prefix_stops_at_the_first_reference() {
+        assert_eq!(
+            Template::parse("https://${secret:a}/x")
+                .unwrap()
+                .literal_prefix(),
+            "https://"
+        );
+        assert_eq!(
+            Template::parse("${secret:a}://").unwrap().literal_prefix(),
+            ""
+        );
+        assert_eq!(Template::parse("").unwrap().literal_prefix(), "");
     }
 
     #[test]
