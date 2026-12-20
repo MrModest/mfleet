@@ -33,7 +33,7 @@ impl Secrets {
         let tree = match self.tree.get() {
             Some(tree) => tree,
             None => {
-                let tree = decrypt(&self.path, key)?;
+                let tree = decrypt("sops", &self.path, key)?;
                 self.tree.get_or_init(|| tree)
             }
         };
@@ -41,14 +41,15 @@ impl Secrets {
     }
 }
 
-fn decrypt(path: &Path, key: &str) -> Result<Value> {
+/// Runs `program`, which is always `sops` outside tests.
+fn decrypt(program: &str, path: &Path, key: &str) -> Result<Value> {
     if !path.is_file() {
         bail!(
             "secret {key:?} is referenced, but the secrets file {} does not exist",
             path.display()
         );
     }
-    let output = match Command::new("sops")
+    let output = match Command::new(program)
         .args(["--decrypt", "--output-type", "json"])
         .arg(path)
         .output()
@@ -155,5 +156,38 @@ mod tests {
         };
         // The path does not exist, so this would fail if it decrypted again.
         assert_eq!(secrets.get("github.token").unwrap(), "ghp_x");
+    }
+
+    /// Runs `decrypt` with a stand-in for sops on an existing file.
+    fn decrypt_error(program: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        format!("{:#}", decrypt(program, &path, "a").unwrap_err())
+    }
+
+    #[test]
+    fn missing_program_is_reported_as_not_on_path() {
+        let error = decrypt_error("mfleet-test-no-such-sops");
+        assert!(error.starts_with("sops is not on PATH"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_spawn_failures_are_not_reported_as_missing() {
+        // Running a directory fails with "permission denied", not "not found".
+        let error = decrypt_error("/");
+        assert!(error.starts_with("could not run sops: "), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_or_garbled_sops_output_is_an_error() {
+        let error = decrypt_error("false");
+        assert!(error.starts_with("sops could not decrypt "), "{error}");
+        // echo prints its arguments, which are not JSON.
+        let error = decrypt_error("echo");
+        assert!(
+            error.starts_with("sops returned invalid JSON for "),
+            "{error}"
+        );
     }
 }

@@ -562,7 +562,8 @@ const TOKEN: &str = "test-token-3f9a";
 
 /// Serves the test MCP server, which requires `Authorization: Bearer <TOKEN>`.
 /// Without the header it answers a plain 401, for the token "forbidden" a plain
-/// 403, and for any other token a 401 with a WWW-Authenticate challenge.
+/// 403, for "narrow" a 403 with an insufficient_scope challenge, and for any
+/// other token a 401 with a WWW-Authenticate challenge.
 async fn serve_with_auth() -> TempDir {
     let service = StreamableHttpService::new(
         || Ok(TestServer),
@@ -577,6 +578,14 @@ async fn serve_with_auth() -> TempDir {
                 match authorization.as_ref().map(|value| value.to_str().unwrap()) {
                     Some(value) if value == format!("Bearer {TOKEN}") => next.run(request).await,
                     Some("Bearer forbidden") => StatusCode::FORBIDDEN.into_response(),
+                    Some("Bearer narrow") => (
+                        StatusCode::FORBIDDEN,
+                        [(
+                            WWW_AUTHENTICATE,
+                            r#"Bearer error="insufficient_scope", scope="repo""#,
+                        )],
+                    )
+                        .into_response(),
                     Some(_) => {
                         (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response()
                     }
@@ -779,10 +788,11 @@ async fn literal_headers_are_sent_without_reading_secrets() {
 }
 
 #[tokio::test]
-async fn unchallenged_401_and_403_get_the_credentials_hint() {
+async fn other_401_and_403_answers_get_the_credentials_hint() {
     for (headers, status) in [
         ("", "401"),
         ("headers:\n  Authorization: Bearer forbidden\n", "403"),
+        ("headers:\n  Authorization: Bearer narrow\n", "403"),
     ] {
         let config = serve_with_auth().await;
         add_to_connector(&config, headers);
