@@ -898,6 +898,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde-saphyr",
+ "serde_json",
  "tokio",
  "url",
 ]
@@ -908,6 +909,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

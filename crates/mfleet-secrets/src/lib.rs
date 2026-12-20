@@ -1,5 +1,6 @@
 use std::{
     cell::OnceCell,
+    ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
     process::Command,
@@ -13,10 +14,14 @@ pub const FILE_NAME: &str = "secrets.sops.yml";
 
 /// Secrets from `secrets.sops.yml`, decrypted with `sops` on first use.
 ///
+/// The file is decrypted once per `Secrets` and the result kept; a failed run
+/// is tried again on the next call. The CLI makes one `Secrets` per process.
 /// Decrypted values stay in memory and are never written to disk.
 pub struct Secrets {
     path: PathBuf,
     tree: OnceCell<Value>,
+    /// Always `sops` outside tests.
+    program: OsString,
 }
 
 impl Secrets {
@@ -24,16 +29,17 @@ impl Secrets {
         Self {
             path: config_dir.join(FILE_NAME),
             tree: OnceCell::new(),
+            program: "sops".into(),
         }
     }
 
     /// Returns the string at a dotted key path such as `github.token`.
-    /// The file is decrypted on the first call only.
+    /// The file is decrypted on the first successful call only.
     pub fn get(&self, key: &str) -> Result<String> {
         let tree = match self.tree.get() {
             Some(tree) => tree,
             None => {
-                let tree = decrypt("sops", &self.path, key)?;
+                let tree = decrypt(&self.program, &self.path, key)?;
                 self.tree.get_or_init(|| tree)
             }
         };
@@ -41,8 +47,7 @@ impl Secrets {
     }
 }
 
-/// Runs `program`, which is always `sops` outside tests.
-fn decrypt(program: &str, path: &Path, key: &str) -> Result<Value> {
+fn decrypt(program: impl AsRef<OsStr>, path: &Path, key: &str) -> Result<Value> {
     if !path.is_file() {
         bail!(
             "secret {key:?} is referenced, but the secrets file {} does not exist",
@@ -149,13 +154,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn decrypts_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let program = dir.path().join("fake-sops");
+        // Stands in for sops: records each run and prints a decrypted tree.
+        let script = format!(
+            "#!/bin/sh\necho run >> '{}'\necho '{{\"a\": {{\"b\": \"v\"}}, \"c\": \"w\"}}'\n",
+            runs.display()
+        );
+        // A child writes the script. If this process held it open for writing,
+        // a process forked by another test could keep that open and make
+        // running the script fail with "text file busy".
+        let status = Command::new("sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+            .arg(&script)
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.path().join(FILE_NAME), "encrypted").unwrap();
+
         let secrets = Secrets {
-            path: PATH.into(),
-            tree: OnceCell::from(tree()),
+            program: program.into(),
+            ..Secrets::from_config_dir(dir.path())
         };
-        // The path does not exist, so this would fail if it decrypted again.
-        assert_eq!(secrets.get("github.token").unwrap(), "ghp_x");
+        assert_eq!(secrets.get("a.b").unwrap(), "v");
+        assert_eq!(secrets.get("c").unwrap(), "w");
+        assert!(secrets.get("missing").is_err());
+        assert_eq!(std::fs::read_to_string(runs).unwrap(), "run\n");
     }
 
     /// Runs `decrypt` with a stand-in for sops on an existing file.
