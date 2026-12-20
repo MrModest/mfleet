@@ -876,6 +876,7 @@ dependencies = [
  "clap",
  "mfleet-config",
  "mfleet-connectors",
+ "mfleet-secrets",
  "rmcp",
  "serde_json",
  "tempfile",
@@ -891,11 +892,21 @@ name = "mfleet-connectors"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "http",
+ "reqwest",
  "rmcp",
  "serde",
  "serde-saphyr",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "mfleet-secrets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
 ]
 
 [[package]]
