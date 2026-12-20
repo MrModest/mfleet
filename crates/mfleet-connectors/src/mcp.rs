@@ -254,6 +254,11 @@ mod tests {
             redactor().scrub(reply).unwrap(),
             json!({"a": ["x", {"[redacted]": "y [redacted]"}], "n": 1, "b": true})
         );
+        // Two hits in one array must still count as a change.
+        assert_eq!(
+            redactor().scrub(json!(["tok", "tok"])).unwrap(),
+            json!(["[redacted]", "[redacted]"])
+        );
         let clean = json!({"a": ["x"], "k": "v"});
         assert_eq!(redactor().scrub(clean.clone()).unwrap(), clean);
     }
