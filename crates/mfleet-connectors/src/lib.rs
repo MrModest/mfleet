@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use http::{HeaderName, HeaderValue};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use url::Url;
 
@@ -28,27 +29,54 @@ pub struct Connector {
 pub struct Endpoint {
     pub url: Url,
     pub headers: HashMap<HeaderName, HeaderValue>,
+    /// Every secret value as inserted, raw and URL-encoded, so callers can
+    /// redact them from messages.
+    pub secrets: Vec<String>,
 }
+
+/// Everything except RFC 3986 unreserved characters gets percent-encoded.
+const URL_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 impl Connector {
     /// Resolves references, calling `secret` for each `${secret:...}` key.
+    /// A secret in the URL is percent-encoded, so it is always data and never
+    /// adds a `/`, `?`, `&` or `#` to the URL.
     /// Errors name the field, never the resolved value.
     pub fn resolve(&self, mut secret: impl FnMut(&str) -> Result<String>) -> Result<Endpoint> {
-        let url = parse_url(&self.url.render(&mut secret)?)
+        let mut secrets = Vec::new();
+        let url = self.url.render(&mut |key| {
+            let value = secret(key)?;
+            let encoded = utf8_percent_encode(&value, URL_VALUE).to_string();
+            secrets.extend([value, encoded.clone()]);
+            Ok(encoded)
+        })?;
+        let url = parse_url(&url)
             .with_context(|| format!("invalid URL {} in {}", self.url, self.path.display()))?;
         let mut headers = HashMap::new();
         for (name, value) in &self.headers {
-            let mut value =
-                HeaderValue::try_from(value.render(&mut secret)?).with_context(|| {
-                    format!(
-                        "invalid value for header {name:?} in {}",
-                        self.path.display()
-                    )
-                })?;
+            let value = value.render(&mut |key| {
+                let value = secret(key)?;
+                secrets.push(value.clone());
+                Ok(value)
+            })?;
+            let mut value = HeaderValue::try_from(value).with_context(|| {
+                format!(
+                    "invalid value for header {name:?} in {}",
+                    self.path.display()
+                )
+            })?;
             value.set_sensitive(true);
             headers.insert(HeaderName::try_from(name.as_str())?, value);
         }
-        Ok(Endpoint { url, headers })
+        Ok(Endpoint {
+            url,
+            headers,
+            secrets,
+        })
     }
 }
 
@@ -212,24 +240,44 @@ mod tests {
             endpoint.headers[&HeaderName::from_static("x-literal")],
             "${x}"
         );
+        assert_eq!(
+            endpoint.secrets,
+            ["path-value", "path-value", "token-value"]
+        );
+    }
+
+    #[test]
+    fn percent_encodes_secrets_in_the_url_but_not_in_headers() {
+        let data = "type: mcp\nurl: https://example.com/${secret:a}/mcp?token=${secret:a}&x=1\nheaders:\n  X-Key: ${secret:a}\n";
+        let connector = parse(FILE.into(), data).unwrap();
+        let endpoint = connector
+            .resolve(|_| Ok("a/b?c&d#e f+~-._".into()))
+            .unwrap();
+        let encoded = "a%2Fb%3Fc%26d%23e%20f%2B~-._";
+        assert_eq!(
+            endpoint.url.as_str(),
+            format!("https://example.com/{encoded}/mcp?token={encoded}&x=1")
+        );
+        assert_eq!(endpoint.url.query_pairs().count(), 2);
+        assert_eq!(
+            endpoint.headers[&HeaderName::from_static("x-key")],
+            "a/b?c&d#e f+~-._"
+        );
+        assert!(endpoint.secrets.contains(&encoded.to_owned()));
+        assert!(endpoint.secrets.contains(&"a/b?c&d#e f+~-._".to_owned()));
     }
 
     #[test]
     fn resolve_errors_name_the_field_but_not_the_value() {
-        let data = "type: mcp\nurl: ${secret:url}\nheaders:\n  X-Key: ${secret:key}\n";
-        let connector = parse(FILE.into(), data).unwrap();
         for (url, field) in [
-            ("ftp://hunter2", "${secret:url}"),
-            ("https://example.com", "X-Key"),
+            // An encoded secret cannot supply the scheme, so this URL is relative.
+            ("${secret:key}/mcp", "${secret:key}/mcp"),
+            ("https://example.com/?k=${secret:key}", "X-Key"),
         ] {
+            let data = format!("type: mcp\nurl: {url}\nheaders:\n  X-Key: ${{secret:key}}\n");
+            let connector = parse(FILE.into(), &data).unwrap();
             let error = connector
-                .resolve(|key| {
-                    Ok(if key == "url" {
-                        url.into()
-                    } else {
-                        "bad\nhunter2".into()
-                    })
-                })
+                .resolve(|_| Ok("https://bad\nhunter2".into()))
                 .err()
                 .unwrap();
             let message = format!("{error:#}");
@@ -238,6 +286,7 @@ mod tests {
             assert!(!message.contains("hunter2"), "{message}");
         }
 
+        let connector = parse(FILE.into(), "type: mcp\nurl: https://x/${secret:url}\n").unwrap();
         let error = connector
             .resolve(|key| anyhow::bail!("secret {key:?} not found"))
             .err()

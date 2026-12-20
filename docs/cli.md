@@ -62,6 +62,8 @@ An unknown namespace, such as `${var:domain}`, makes the connector file invalid.
 
 To write a literal `$`, double it: `$${` produces `${`. A `$` that is not followed by `$` or `{` stays as it is.
 
+A secret inserted into `url` is percent-encoded: every character except letters, digits, and `-._~` becomes `%XX`. A token can therefore go into a path segment or a query value, as in `https://ha.example.com/mcp?token=${secret:ha.token}`, without its `/`, `?`, `&`, `#`, or `+` changing the URL's structure. It also means a secret cannot hold a whole URL or a scheme. Header values are inserted as they are.
+
 ### Secrets file
 
 `<config dir>/secrets.sops.yml` is an ordinary YAML file encrypted with [sops](https://github.com/getsops/sops). Create and edit it with `sops`, using whatever keys sops is set up for, such as age:

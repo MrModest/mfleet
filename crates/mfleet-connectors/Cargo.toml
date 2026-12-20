@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 http.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = ["client", "reqwest", "transport-streamable-http-client-reqwest"] }
 serde.workspace = true

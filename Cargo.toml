@@ -15,6 +15,7 @@ http = "1"
 mfleet-config = { path = "crates/mfleet-config" }
 mfleet-connectors = { path = "crates/mfleet-connectors" }
 mfleet-secrets = { path = "crates/mfleet-secrets" }
+percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "3.16", default-features = false }
 serde = { version = "1", features = ["derive"] }

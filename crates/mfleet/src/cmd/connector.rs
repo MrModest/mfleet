@@ -110,27 +110,19 @@ fn config_dir() -> CliResult<PathBuf> {
 struct Target {
     connector: Connector,
     endpoint: Endpoint,
-    /// Secret values used by the endpoint, to keep them out of error messages.
-    secrets: Vec<String>,
 }
 
 fn load(name: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
     if let Some(connector) = mfleet_connectors::load(&config_dir, name).code(Failure::Config)? {
         // Decrypts the secrets file only if the connector references a secret.
-        let store = Secrets::from_config_dir(&config_dir);
-        let mut secrets = Vec::new();
+        let secrets = Secrets::from_config_dir(&config_dir);
         let endpoint = connector
-            .resolve(|key| {
-                let value = store.get(key)?;
-                secrets.push(value.clone());
-                Ok(value)
-            })
+            .resolve(|key| secrets.get(key))
             .code(Failure::Config)?;
         return Ok(Target {
             connector,
             endpoint,
-            secrets,
         });
     }
     let directory = config_dir.join("connectors");
@@ -154,7 +146,7 @@ fn run_network<T>(target: &Target, operation: impl Future<Output = CliResult<T>>
         .code(Failure::Operation)?;
     runtime
         .block_on(operation)
-        .map_err(|(failure, error)| (failure, redact(error, &target.secrets)))
+        .map_err(|(failure, error)| (failure, redact(error, &target.endpoint.secrets)))
 }
 
 /// Replaces secret values in an error message, in case a library quoted one,
