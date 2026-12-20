@@ -37,10 +37,11 @@ impl McpClient {
             Ok(service) => service,
             Err(error) => {
                 return Err(match rejected_status(&error) {
-                    Some(status) => anyhow::Error::new(error).context(format!(
+                    // The transport error only repeats the status with rmcp type names.
+                    Some(status) => anyhow::anyhow!(
                         "the server rejected the credentials (HTTP {status}); \
                          the token may be wrong or expired"
-                    )),
+                    ),
                     None => error.into(),
                 });
             }
