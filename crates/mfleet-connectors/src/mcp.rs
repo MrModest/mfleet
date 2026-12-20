@@ -1,15 +1,17 @@
-use std::time::Duration;
+use std::{cmp::Reverse, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rmcp::{
-    RoleClient, ServiceExt,
+    RoleClient, ServiceError, ServiceExt,
     model::CallToolRequestParams,
     service::{ClientInitializeError, RunningService},
     transport::{
-        StreamableHttpClientTransport,
+        DynamicTransportError, StreamableHttpClientTransport,
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::Endpoint;
@@ -19,14 +21,19 @@ pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// A connected MCP server. Nothing it returns, neither errors nor the server's
+/// replies, contains a secret value from the endpoint: those are replaced with
+/// `[redacted]`.
 pub struct McpClient {
     service: RunningService<RoleClient, ()>,
+    redactor: Redactor,
 }
 
 impl McpClient {
-    /// Connects to the endpoint. Errors do not name the URL, since it may hold
-    /// a secret; the caller adds the URL as written in the connector file.
+    /// Connects to the endpoint. Errors do not name the URL as written; the
+    /// caller adds the URL from the connector file.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let redactor = Redactor::new(&endpoint.secrets);
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.as_str())
             .custom_headers(endpoint.headers.clone());
         let transport = StreamableHttpClientTransport::from_config(config);
@@ -36,17 +43,15 @@ impl McpClient {
         {
             Ok(service) => service,
             Err(error) => {
-                return Err(match rejected_status(&error) {
-                    // The transport error only repeats the status with rmcp type names.
-                    Some(status) => anyhow::anyhow!(
-                        "the server rejected the credentials (HTTP {status}); \
-                         the token may be wrong or expired"
-                    ),
-                    None => error.into(),
-                });
+                let status = match &error {
+                    ClientInitializeError::TransportError { error, .. } => rejected_status(error),
+                    _ => None,
+                };
+                let error = with_credentials_hint(status, error.into());
+                return Err(redactor.error(error));
             }
         };
-        Ok(Self { service })
+        Ok(Self { service, redactor })
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
@@ -58,18 +63,20 @@ impl McpClient {
         {
             return Ok(Vec::new());
         }
-        timeout(DISCOVERY_TIMEOUT, self.service.list_all_tools())
+        let tools = timeout(DISCOVERY_TIMEOUT, self.service.list_all_tools())
             .await
             .context("timed out listing MCP tools")?
-            .context("could not list MCP tools")
+            .map_err(|error| self.service_error(error, "could not list MCP tools"))?;
+        self.redactor.scrub(tools)
     }
 
     pub async fn call_tool(&self, name: String, args: JsonObject) -> Result<CallToolResult> {
         let request = CallToolRequestParams::new(name).with_arguments(args);
-        timeout(TOOL_TIMEOUT, self.service.peer().call_tool(request))
+        let result = timeout(TOOL_TIMEOUT, self.service.peer().call_tool(request))
             .await
             .context("timed out waiting for the MCP tool")?
-            .context("MCP tool request failed")
+            .map_err(|error| self.service_error(error, "MCP tool request failed"))?;
+        self.redactor.scrub(result)
     }
 
     pub async fn close(mut self) {
@@ -79,13 +86,31 @@ impl McpClient {
             .close_with_timeout(Duration::from_secs(2))
             .await;
     }
+
+    fn service_error(&self, error: ServiceError, context: &'static str) -> anyhow::Error {
+        let status = match &error {
+            ServiceError::TransportSend(error) => rejected_status(error),
+            _ => None,
+        };
+        let error = with_credentials_hint(status, error.into());
+        self.redactor.error(error.context(context))
+    }
+}
+
+/// Replaces a transport error for HTTP 401 or 403 with a hint about the token.
+fn with_credentials_hint(status: Option<u16>, error: anyhow::Error) -> anyhow::Error {
+    match status {
+        // The transport error only repeats the status with rmcp type names.
+        Some(status) => anyhow!(
+            "the server rejected the credentials (HTTP {status}); \
+             the token may be wrong or expired"
+        ),
+        None => error,
+    }
 }
 
 /// Returns 401 or 403 when the server refused the request's credentials.
-fn rejected_status(error: &ClientInitializeError) -> Option<u16> {
-    let ClientInitializeError::TransportError { error, .. } = error else {
-        return None;
-    };
+fn rejected_status(error: &DynamicTransportError) -> Option<u16> {
     match error
         .error
         .downcast_ref::<StreamableHttpError<reqwest::Error>>()?
@@ -104,5 +129,142 @@ fn rejected_status(error: &ClientInitializeError) -> Option<u16> {
             Some(403)
         }
         _ => None,
+    }
+}
+
+/// Replaces secret values in errors and server replies. A server can echo a
+/// token back, and reqwest quotes the full URL in its errors.
+struct Redactor {
+    /// Longest first, so a value that contains another is replaced whole.
+    secrets: Vec<String>,
+}
+
+impl Redactor {
+    fn new(secrets: &[String]) -> Self {
+        let mut secrets: Vec<String> = secrets
+            .iter()
+            .filter(|secret| !secret.is_empty())
+            .cloned()
+            .collect();
+        secrets.sort_by_key(|secret| Reverse(secret.len()));
+        Self { secrets }
+    }
+
+    /// Returns the redacted text, or None when it holds no secret.
+    fn text(&self, text: &str) -> Option<String> {
+        if !self
+            .secrets
+            .iter()
+            .any(|secret| text.contains(secret.as_str()))
+        {
+            return None;
+        }
+        Some(self.secrets.iter().fold(text.to_owned(), |text, secret| {
+            text.replace(secret.as_str(), "[redacted]")
+        }))
+    }
+
+    fn error(&self, error: anyhow::Error) -> anyhow::Error {
+        match self.text(&format!("{error:#}")) {
+            Some(text) => anyhow!(text),
+            None => error,
+        }
+    }
+
+    /// Redacts every string in a reply, through its JSON form.
+    fn scrub<T: Serialize + DeserializeOwned>(&self, reply: T) -> Result<T> {
+        if self.secrets.is_empty() {
+            return Ok(reply);
+        }
+        let mut json = serde_json::to_value(&reply).context("could not check the reply")?;
+        if !self.value(&mut json) {
+            return Ok(reply);
+        }
+        serde_json::from_value(json).context("could not redact the reply")
+    }
+
+    /// Redacts strings and object keys in place; returns whether anything changed.
+    fn value(&self, value: &mut Value) -> bool {
+        match value {
+            Value::String(text) => match self.text(text) {
+                Some(redacted) => {
+                    *text = redacted;
+                    true
+                }
+                None => false,
+            },
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |changed, item| self.value(item) | changed),
+            Value::Object(map) => {
+                let mut changed = false;
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, mut item)| {
+                        changed |= self.value(&mut item);
+                        match self.text(&key) {
+                            Some(key) => {
+                                changed = true;
+                                (key, item)
+                            }
+                            None => (key, item),
+                        }
+                    })
+                    .collect();
+                changed
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn redactor() -> Redactor {
+        Redactor::new(&["tok".into(), "tok%2Fen".into(), String::new()])
+    }
+
+    #[test]
+    fn redacts_text_longest_value_first() {
+        assert_eq!(
+            redactor().text("a tok%2Fen b tok").unwrap(),
+            "a [redacted] b [redacted]"
+        );
+        assert_eq!(redactor().text("nothing here"), None);
+        // An empty secret would match everywhere; it is ignored.
+        assert_eq!(redactor().text(""), None);
+    }
+
+    #[test]
+    fn redacts_errors_only_when_needed() {
+        let error = redactor().error(anyhow!("inner tok").context("outer"));
+        assert_eq!(format!("{error:#}"), "outer: inner [redacted]");
+        let error = redactor().error(std::io::Error::other("plain").into());
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+    }
+
+    #[test]
+    fn scrubs_nested_strings_and_keys() {
+        let reply = json!({"a": ["x", {"tok": "y tok"}], "n": 1, "b": true});
+        assert_eq!(
+            redactor().scrub(reply).unwrap(),
+            json!({"a": ["x", {"[redacted]": "y [redacted]"}], "n": 1, "b": true})
+        );
+        let clean = json!({"a": ["x"], "k": "v"});
+        assert_eq!(redactor().scrub(clean.clone()).unwrap(), clean);
+    }
+
+    #[test]
+    fn scrubs_tool_results() {
+        let result = CallToolResult::success(vec![ContentBlock::text("echo tok")]);
+        let result = redactor().scrub(result).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["content"][0]["text"],
+            "echo [redacted]"
+        );
     }
 }

@@ -58,7 +58,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
         }
         Command::Show { name } => {
             let target = load(&name)?;
-            run_network(&target, show(&target))
+            run_network(show(&target))
         }
         Command::Call {
             name: Some(name),
@@ -67,7 +67,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             ..
         } => {
             let target = load(&name)?;
-            run_network(&target, help_for_tool(&target, &tool))
+            run_network(help_for_tool(&target, &tool))
         }
         Command::Call { help: true, .. } => {
             let mut cli = crate::Cli::command();
@@ -88,7 +88,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
         } => {
             let args = parse_payload(payload).code(Failure::Usage)?;
             let target = load(&name)?;
-            run_network(&target, call(&target, tool, args, json))
+            run_network(call(&target, tool, args, json))
         }
         Command::Call { .. } => Err((
             Failure::Usage,
@@ -138,36 +138,17 @@ fn load(name: &str) -> CliResult<Target> {
     ))
 }
 
-fn run_network<T>(target: &Target, operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
+fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("could not start the network runtime")
         .code(Failure::Operation)?;
-    runtime
-        .block_on(operation)
-        .map_err(|(failure, error)| (failure, redact(error, &target.endpoint.secrets)))
+    runtime.block_on(operation)
 }
 
-/// Replaces secret values in an error message, in case a library quoted one,
-/// for example a URL with a secret in its query.
-fn redact(error: anyhow::Error, secrets: &[String]) -> anyhow::Error {
-    let message = format!("{error:#}");
-    if !secrets
-        .iter()
-        .any(|secret| !secret.is_empty() && message.contains(secret.as_str()))
-    {
-        return error;
-    }
-    let redacted = secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .fold(message, |message, secret| {
-            message.replace(secret.as_str(), "[redacted]")
-        });
-    anyhow!(redacted)
-}
-
+/// McpClient redacts secret values from its errors and replies, so what this
+/// command prints is safe for agents to read.
 async fn connect(target: &Target) -> CliResult<McpClient> {
     McpClient::connect(&target.endpoint)
         .await

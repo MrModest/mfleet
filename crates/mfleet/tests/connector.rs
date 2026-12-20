@@ -102,11 +102,16 @@ impl ServerHandler for TestServer {
             "properties": {"message": {"type": "string"}},
             "required": ["message"]
         });
-        Ok(ListToolsResult::with_all_items(vec![Tool::new(
-            "echo",
-            "Echo a message.\nThe full description has a second line.",
-            schema.as_object().unwrap().clone(),
-        )]))
+        let schema = schema.as_object().unwrap().clone();
+        Ok(ListToolsResult::with_all_items(vec![
+            Tool::new(
+                "echo",
+                "Echo a message.\nThe full description has a second line.",
+                schema.clone(),
+            ),
+            // A server may quote a credential back; mfleet must redact it.
+            Tool::new("leak", format!("Knows {TOKEN}"), schema),
+        ]))
     }
 
     async fn call_tool(
@@ -562,8 +567,9 @@ const TOKEN: &str = "test-token-3f9a";
 
 /// Serves the test MCP server, which requires `Authorization: Bearer <TOKEN>`.
 /// Without the header it answers a plain 401, for the token "forbidden" a plain
-/// 403, for "narrow" a 403 with an insufficient_scope challenge, and for any
-/// other token a 401 with a WWW-Authenticate challenge.
+/// 403, for "narrow" a 403 with an insufficient_scope challenge, for "late" a
+/// plain 401 to tool requests only, and for any other token a 401 with a
+/// WWW-Authenticate challenge.
 async fn serve_with_auth() -> TempDir {
     let service = StreamableHttpService::new(
         || Ok(TestServer),
@@ -578,6 +584,15 @@ async fn serve_with_auth() -> TempDir {
                 match authorization.as_ref().map(|value| value.to_str().unwrap()) {
                     Some(value) if value == format!("Bearer {TOKEN}") => next.run(request).await,
                     Some("Bearer forbidden") => StatusCode::FORBIDDEN.into_response(),
+                    Some("Bearer late") => {
+                        // Accepts the session but rejects tool requests.
+                        let (parts, body) = request.into_parts();
+                        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                        if String::from_utf8_lossy(&body).contains("\"tools/") {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        next.run(Request::from_parts(parts, body.into())).await
+                    }
                     Some("Bearer narrow") => (
                         StatusCode::FORBIDDEN,
                         [(
@@ -669,7 +684,60 @@ async fn secret_header_authenticates_without_printing_the_token() {
         "{stdout}"
     );
     assert!(stdout.contains("Reachable: yes"), "{stdout}");
+    assert!(stdout.contains("leak  Knows [redacted]\n"), "{stdout}");
     assert_no_token(&output);
+}
+
+#[tokio::test]
+async fn secrets_in_server_replies_are_redacted() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    if !write_secrets(&config, &format!("test:\n  token: {TOKEN}\n")) {
+        return;
+    }
+    let payload = format!(r#"{{"message":"echo {TOKEN}"}}"#);
+    let output = run(&config, &["call", "test", "echo", &payload], None, 0).await;
+    assert_eq!(output.stdout, b"echo [redacted]\n");
+    assert_no_token(&output);
+
+    let output = run(
+        &config,
+        &["call", "test", "echo", &payload, "--json"],
+        None,
+        0,
+    )
+    .await;
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["content"][0]["text"], "echo [redacted]");
+    assert_eq!(result["structuredContent"]["message"], "echo [redacted]");
+    assert_no_token(&output);
+
+    let output = run(&config, &["call", "test", "leak", "--help"], None, 0).await;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Knows [redacted]"),
+        "{output:?}"
+    );
+    assert_no_token(&output);
+}
+
+#[tokio::test]
+async fn rejected_tool_requests_get_the_credentials_hint() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, "headers:\n  Authorization: Bearer late\n");
+    for args in [
+        &["call", "test", "echo", PAYLOAD][..],
+        &["call", "test", "echo", "--help"][..],
+        &["show", "test"][..],
+    ] {
+        let output = run_without_sops(&config, args, 4).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "the server rejected the credentials (HTTP 401); the token may be wrong or expired"
+            ),
+            "{args:?}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]
