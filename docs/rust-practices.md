@@ -1,0 +1,68 @@
+# Rust practices
+
+## Layout
+
+The root `Cargo.toml` is a virtual workspace: it describes the workspace rather than a package. Crates live one level deep in `crates/*`, with each folder named after its package. Create a domain crate when it has real code, not in advance. The `mfleet` binary owns clap parsing and maps each area to `src/cmd/<area>.rs`. See [ADR 0001](adr/0001-cargo-workspace-layout.md) for the boundaries and rationale.
+
+## Dependencies
+
+Declare shared versions in root `[workspace.dependencies]` and opt in from each crate with `name.workspace = true`, adding features there when needed. A crate can use only dependencies declared in its own manifest, even if another dependency uses them. Domain crates do not depend on adapters or libraries used for an adapter's job, such as clap or an MCP server library. They do declare what their own job needs: `mfleet-connectors` uses rmcp as a client. Commit `Cargo.lock` for reproducible builds; workspace packages inherit `publish = false`.
+
+## Feature unification
+
+Cargo combines enabled features for a dependency across a workspace build. One crate can therefore compile in the workspace while missing a feature it needs when built alone. Check an individual package with `cargo build -p <crate>` when changing its dependencies or features.
+
+## Errors
+
+Use `anyhow` in the binary. Libraries can start with `anyhow`; use `thiserror` when callers need to branch on error kinds. For a lookup where absence is expected, return `Result<Option<T>>`: `Ok(None)` means not found, while `Err` means the lookup failed. The CLI's [exit codes](cli.md#exit-codes) are documented separately.
+
+## Async
+
+Libraries may expose `async fn` without starting a runtime. In production, the binary starts a current-thread Tokio runtime only for commands that need network access. This keeps other commands from paying for runtime startup.
+
+## Tests
+
+Put unit tests in a `#[cfg(test)] mod tests` in the same file as the code. Rust allows these tests to access private items. Put integration tests in `crates/<crate>/tests/`, where they exercise the public API or binary as a caller would. The binary's connector integration tests start a local axum server on an ephemeral loopback port with an rmcp streamable HTTP service. Its fixture advertises an echo tool and returns several result types, so tests can exercise the CLI without an external MCP server.
+
+## Mutation testing
+
+Use cargo-mutants to check whether tests catch changes in behavior. Include `--test-workspace true`: binary integration tests cover library code, so testing only the mutated package can miss that coverage.
+
+```sh
+cargo mutants --workspace --test-workspace true --timeout 180
+```
+
+The mutation workflow gates on a PR adding a test attribute or a new file under a tests directory. It uses `--in-diff` to select changed code. Missed mutants and timeouts are informational; other execution failures can fail the job. For same-repository PRs it creates or updates a sticky comment with the results. Fork PRs do not get the comment because their token is read-only.
+
+## Release profile
+
+The root manifest sets:
+
+```toml
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = "s"
+```
+
+In the reported measurements, these settings reduced the binary from 11.8 MB to about 5.0 MB. `"z"` was about 0.3 MB smaller, but one live call measured slower, so the profile uses `"s"`. A clean release build with LTO takes about two minutes; these measurements are machine and workload dependent.
+
+## Build directory
+
+This machine shares `/home/me/.cache/cargo-build/shared` across projects. Never run a bare `cargo clean`: it removes other projects' build artifacts too. Use `cargo clean -p <crate>` when a package needs cleaning.
+
+## Lints and CI
+
+Workspace lints forbid `unsafe_code`, and each crate inherits them. Before pushing, run the same checks as CI:
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+```
+
+## Style
+
+Prefer plain functions and structs to patterns carried over from Java or C#. Do not introduce a trait for a single implementation or add a prelude or glob re-exports. Accept borrowed `&Path` when a function only needs a path; store `PathBuf` when ownership is needed. These choices keep interfaces small and make ownership explicit.
