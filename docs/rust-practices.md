@@ -36,7 +36,7 @@ The mutation workflow gates on a PR adding a test attribute or a new file under 
 
 ## Release profile
 
-The root manifest sets:
+The release profile aims for low CPU and memory use at runtime; binary size is secondary. It uses Cargo's default optimization level 3:
 
 ```toml
 [profile.release]
@@ -44,10 +44,17 @@ strip = "symbols"
 lto = true
 codegen-units = 1
 panic = "abort"
-opt-level = "s"
 ```
 
-In the reported measurements, these settings reduced the binary from 11.8 MB to about 5.0 MB. `"z"` was about 0.3 MB smaller, but one live call measured slower, so the profile uses `"s"`. A clean release build with LTO takes about two minutes; these measurements are machine and workload dependent.
+On this machine, the size-optimized and speed-optimized builds measured as follows. Wall time and maximum RSS are medians of five runs with a DeepWiki MCP connector; `show` includes a live network request.
+
+| Measurement | `opt-level = "s"` | Default (3) |
+| --- | ---: | ---: |
+| Binary size | 4,994,608 bytes | 8,437,664 bytes |
+| `connector list` wall time / max RSS | 0.00 s / 4,352 KiB | 0.00 s / 4,608 KiB |
+| `connector show deepwiki` wall time / max RSS | 1.74 s / 6,784 KiB | 1.74 s / 8,832 KiB |
+
+Ripgrep, uv and ruff use the same release settings. Use `opt-level = "s"` or `"z"` when size matters more than speed; ruff keeps `"z"` in a separate `minimal-size` profile.
 
 ## Build directory
 
