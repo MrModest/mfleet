@@ -10,9 +10,10 @@ use clap::{CommandFactory, Subcommand};
 use serde_json::Value;
 
 use mfleet_connectors::{
-    Connector,
+    Connector, Endpoint,
     mcp::{CallToolResult, ContentBlock, JsonObject, McpClient},
 };
+use mfleet_secrets::Secrets;
 
 use super::{CliResult, Failure, ResultExt};
 
@@ -56,8 +57,8 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Show { name } => {
-            let connector = load(&name)?;
-            run_network(show(&connector))
+            let target = load(&name)?;
+            run_network(show(&target))
         }
         Command::Call {
             name: Some(name),
@@ -65,8 +66,8 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             help: true,
             ..
         } => {
-            let connector = load(&name)?;
-            run_network(help_for_tool(&connector, &tool))
+            let target = load(&name)?;
+            run_network(help_for_tool(&target, &tool))
         }
         Command::Call { help: true, .. } => {
             let mut cli = crate::Cli::command();
@@ -86,8 +87,8 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             help: false,
         } => {
             let args = parse_payload(payload).code(Failure::Usage)?;
-            let connector = load(&name)?;
-            run_network(call(&connector, tool, args, json))
+            let target = load(&name)?;
+            run_network(call(&target, tool, args, json))
         }
         Command::Call { .. } => Err((
             Failure::Usage,
@@ -105,10 +106,24 @@ fn config_dir() -> CliResult<PathBuf> {
     })
 }
 
-fn load(name: &str) -> CliResult<Connector> {
+/// A loaded connector together with its resolved endpoint.
+struct Target {
+    connector: Connector,
+    endpoint: Endpoint,
+}
+
+fn load(name: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
     if let Some(connector) = mfleet_connectors::load(&config_dir, name).code(Failure::Config)? {
-        return Ok(connector);
+        // Decrypts the secrets file only if the connector references a secret.
+        let secrets = Secrets::from_config_dir(&config_dir);
+        let endpoint = connector
+            .resolve(|key| secrets.get(key))
+            .code(Failure::Config)?;
+        return Ok(Target {
+            connector,
+            endpoint,
+        });
     }
     let directory = config_dir.join("connectors");
     let names = mfleet_connectors::list_names(&directory).code(Failure::Config)?;
@@ -132,6 +147,15 @@ fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T>
     runtime.block_on(operation)
 }
 
+/// McpClient redacts secret values from its errors and replies, so what this
+/// command prints is safe for agents to read.
+async fn connect(target: &Target) -> CliResult<McpClient> {
+    McpClient::connect(&target.endpoint)
+        .await
+        .with_context(|| format!("could not connect to {}", target.connector.url))
+        .code(Failure::Connection)
+}
+
 fn parse_payload(mut payload: String) -> Result<JsonObject> {
     if payload == "-" {
         payload.clear();
@@ -146,19 +170,27 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
     Ok(object)
 }
 
-async fn show(connector: &Connector) -> CliResult<ExitCode> {
+async fn show(target: &Target) -> CliResult<ExitCode> {
+    let connector = &target.connector;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", connector.path.display()).code(Failure::Operation)?;
     writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
+    // Templates print as written, so resolved secrets never reach stdout.
     writeln!(stdout, "URL: {}", connector.url).code(Failure::Operation)?;
-    let client = McpClient::connect(&connector.url).await;
+    if !connector.headers.is_empty() {
+        writeln!(stdout, "Headers:").code(Failure::Operation)?;
+        for (name, value) in &connector.headers {
+            writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
+        }
+    }
+    let client = connect(target).await;
     writeln!(
         stdout,
         "Reachable: {}",
         if client.is_ok() { "yes" } else { "no" }
     )
     .code(Failure::Operation)?;
-    let client = client.code(Failure::Connection)?;
+    let client = client?;
     let tools = client.list_tools().await;
     client.close().await;
     let tools = tools.code(Failure::Connection)?;
@@ -179,10 +211,8 @@ async fn show(connector: &Connector) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn help_for_tool(connector: &Connector, name: &str) -> CliResult<ExitCode> {
-    let client = McpClient::connect(&connector.url)
-        .await
-        .code(Failure::Connection)?;
+async fn help_for_tool(target: &Target, name: &str) -> CliResult<ExitCode> {
+    let client = connect(target).await?;
     let tools = client.list_tools().await;
     client.close().await;
     let tool = tools
@@ -203,15 +233,8 @@ async fn help_for_tool(connector: &Connector, name: &str) -> CliResult<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
-async fn call(
-    connector: &Connector,
-    tool: String,
-    args: JsonObject,
-    json: bool,
-) -> CliResult<ExitCode> {
-    let client = McpClient::connect(&connector.url)
-        .await
-        .code(Failure::Connection)?;
+async fn call(target: &Target, tool: String, args: JsonObject, json: bool) -> CliResult<ExitCode> {
+    let client = connect(target).await?;
     let result = client.call_tool(tool, args).await;
     client.close().await;
     let result = result.code(Failure::Connection)?;

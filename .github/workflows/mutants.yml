@@ -43,6 +43,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.gate.outputs.run == 'true'
 
+      - name: Install sops and age for the secrets tests
+        if: steps.gate.outputs.run == 'true'
+        uses: ./.github/actions/install-sops-age
+
       - name: Install cargo-mutants
         if: steps.gate.outputs.run == 'true'
         run: cargo install --locked cargo-mutants --version 27.1.0

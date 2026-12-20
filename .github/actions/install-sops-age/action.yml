@@ -1,0 +1,16 @@
+name: Install sops and age
+description: Installs pinned sops and age binaries for the secrets tests.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        bin="$RUNNER_TEMP/bin"
+        mkdir -p "$bin"
+        curl -fsSLo "$bin/sops" https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
+        echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  $bin/sops" | sha256sum -c -
+        chmod +x "$bin/sops"
+        curl -fsSLo "$RUNNER_TEMP/age.tgz" https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-linux-amd64.tar.gz
+        echo "7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50  $RUNNER_TEMP/age.tgz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/age.tgz" -C "$bin" --strip-components=1 age/age age/age-keygen
+        echo "$bin" >> "$GITHUB_PATH"
