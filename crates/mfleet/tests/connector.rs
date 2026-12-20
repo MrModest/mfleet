@@ -11,8 +11,12 @@ use std::{
 use axum::{
     Router,
     extract::Request,
-    http::Method,
+    http::{
+        Method, StatusCode,
+        header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    },
     middleware::{self, Next},
+    response::IntoResponse,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -48,6 +52,8 @@ fn connector_command(config: &TempDir, args: &[&str]) -> Command {
     command
         .env("MFLEET_CONFIG_DIR", config.path())
         .env("NO_PROXY", "127.0.0.1")
+        .env("SOPS_AGE_KEY_FILE", config.path().join("age.key"))
+        .env_remove("SOPS_AGE_KEY")
         .arg("connector")
         .args(args);
     command
@@ -550,4 +556,301 @@ async fn protocol_error_exits_four() {
     let config = serve().await;
     let output = run(&config, &["call", "test", "missing", "{}"], None, 4).await;
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown tool"));
+}
+
+const TOKEN: &str = "test-token-3f9a";
+
+/// Serves the test MCP server, which requires `Authorization: Bearer <TOKEN>`.
+/// Without the header it answers a plain 401, for the token "forbidden" a plain
+/// 403, and for any other token a 401 with a WWW-Authenticate challenge.
+async fn serve_with_auth() -> TempDir {
+    let service = StreamableHttpService::new(
+        || Ok(TestServer),
+        LocalSessionManager::default().into(),
+        Default::default(),
+    );
+    let app = Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(
+            |request: Request, next: Next| async move {
+                let authorization = request.headers().get(AUTHORIZATION).cloned();
+                match authorization.as_ref().map(|value| value.to_str().unwrap()) {
+                    Some(value) if value == format!("Bearer {TOKEN}") => next.run(request).await,
+                    Some("Bearer forbidden") => StatusCode::FORBIDDEN.into_response(),
+                    Some(_) => {
+                        (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response()
+                    }
+                    None => StatusCode::UNAUTHORIZED.into_response(),
+                }
+            },
+        ));
+    serve_app(app).await
+}
+
+fn add_to_connector(config: &TempDir, yaml: &str) {
+    let path = config.path().join("connectors/test.yml");
+    let existing = fs::read_to_string(&path).unwrap();
+    fs::write(path, existing + yaml).unwrap();
+}
+
+/// Encrypts `yaml` into the config's secrets file with a throwaway age key.
+/// Returns false, so the caller can skip, when sops or age-keygen is missing.
+fn write_secrets(config: &TempDir, yaml: &str) -> bool {
+    let key = config.path().join("age.key");
+    let keygen = match std::process::Command::new("age-keygen")
+        .arg("-o")
+        .arg(&key)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipping: age-keygen is not on PATH");
+            return false;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert!(keygen.status.success(), "{keygen:?}");
+    let stderr = String::from_utf8(keygen.stderr).unwrap();
+    let public = stderr.split("Public key: ").nth(1).unwrap().trim();
+
+    let path = config.path().join("secrets.sops.yml");
+    fs::write(&path, yaml).unwrap();
+    let sops = match std::process::Command::new("sops")
+        .args(["--encrypt", "--in-place", "--age", public])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipping: sops is not on PATH");
+            return false;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert!(sops.status.success(), "{sops:?}");
+    assert!(!fs::read_to_string(&path).unwrap().contains(TOKEN));
+    true
+}
+
+fn assert_no_token(output: &Output) {
+    let all = [&output.stdout[..], &output.stderr[..]].concat();
+    assert!(
+        !String::from_utf8_lossy(&all).contains(TOKEN),
+        "the token leaked: {output:?}"
+    );
+}
+
+const SECRET_HEADER: &str = "headers:\n  Authorization: Bearer ${secret:test.token}\n";
+
+#[tokio::test]
+async fn secret_header_authenticates_without_printing_the_token() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    if !write_secrets(&config, &format!("test:\n  token: {TOKEN}\n")) {
+        return;
+    }
+    let output = run(&config, &["call", "test", "echo", PAYLOAD], None, 0).await;
+    assert_eq!(output.stdout, format!("{MESSAGE}\n").as_bytes());
+    assert_no_token(&output);
+
+    let output = run(&config, &["show", "test"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Headers:\n  Authorization: Bearer ${secret:test.token}\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Reachable: yes"), "{stdout}");
+    assert_no_token(&output);
+}
+
+#[tokio::test]
+async fn rejected_token_exits_four_with_a_hint() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    if !write_secrets(&config, "test:\n  token: wrong-token\n") {
+        return;
+    }
+    for args in [
+        &["call", "test", "echo", PAYLOAD][..],
+        &["call", "test", "echo", "--help"][..],
+        &["show", "test"][..],
+    ] {
+        let output = run(&config, args, None, 4).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("HTTP 401"), "{stderr}");
+        assert!(stderr.contains("token may be wrong or expired"), "{stderr}");
+        assert!(!stderr.contains("wrong-token"), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn missing_secret_names_the_key_and_file() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    if !write_secrets(&config, &format!("other:\n  token: {TOKEN}\n")) {
+        return;
+    }
+    let path = config.path().join("secrets.sops.yml");
+    for args in [
+        &["call", "test", "echo", PAYLOAD][..],
+        &["show", "test"][..],
+    ] {
+        let output = run(&config, args, None, 3).await;
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "error: secret \"test.token\" not found in {}\n",
+                path.display()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn secret_in_the_url_is_redacted_from_errors() {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let config = tempfile::tempdir().unwrap();
+    write_connector(
+        config.path(),
+        "test",
+        &format!(
+            "type: mcp\nurl: http://{}/mcp?key=${{secret:test.token}}\n",
+            socket.local_addr().unwrap()
+        ),
+    );
+    if !write_secrets(&config, &format!("test:\n  token: {TOKEN}\n")) {
+        return;
+    }
+    let output = run(&config, &["show", "test"], None, 4).await;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("?key=${secret:test.token}"),
+        "{output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("could not connect to"),
+        "{output:?}"
+    );
+    assert_no_token(&output);
+}
+
+#[tokio::test]
+async fn undecryptable_secrets_file_passes_on_the_sops_error() {
+    if std::process::Command::new("sops")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: sops is not on PATH");
+        return;
+    }
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    let path = config.path().join("secrets.sops.yml");
+    fs::write(&path, "test:\n  token: plain\n").unwrap();
+    let output = run(&config, &["show", "test"], None, 3).await;
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: sops could not decrypt {}:\n",
+            path.display()
+        )),
+        "{stderr}"
+    );
+    // sops explains the failure on the following lines.
+    assert!(stderr.lines().count() > 1, "{stderr}");
+}
+
+// The tests below need no sops.
+
+#[tokio::test]
+async fn literal_headers_are_sent_without_reading_secrets() {
+    let config = serve_with_auth().await;
+    add_to_connector(
+        &config,
+        &format!("headers:\n  Authorization: Bearer {TOKEN}\n"),
+    );
+    // An unreadable secrets file and no sops on PATH must not matter.
+    fs::write(config.path().join("secrets.sops.yml"), "not encrypted").unwrap();
+    let output = run_without_sops(&config, &["call", "test", "echo", PAYLOAD], 0).await;
+    assert_eq!(output.stdout, format!("{MESSAGE}\n").as_bytes());
+}
+
+#[tokio::test]
+async fn unchallenged_401_and_403_get_the_credentials_hint() {
+    for (headers, status) in [
+        ("", "401"),
+        ("headers:\n  Authorization: Bearer forbidden\n", "403"),
+    ] {
+        let config = serve_with_auth().await;
+        add_to_connector(&config, headers);
+        let output = run_without_sops(&config, &["call", "test", "echo", PAYLOAD], 4).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "the server rejected the credentials (HTTP {status}); the token may be wrong or expired"
+            )),
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn other_http_errors_get_no_credentials_hint() {
+    let config = serve_app(Router::new()).await;
+    let output = run_without_sops(&config, &["show", "test"], 4).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("could not connect to"), "{stderr}");
+    assert!(!stderr.contains("credentials"), "{stderr}");
+}
+
+#[tokio::test]
+async fn secret_reference_without_a_secrets_file_is_a_config_error() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    let output = run_without_sops(&config, &["show", "test"], 3).await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "error: secret \"test.token\" is referenced, but the secrets file {} does not exist\n",
+            config.path().join("secrets.sops.yml").display()
+        )
+    );
+}
+
+#[tokio::test]
+async fn secret_reference_without_sops_is_a_config_error() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    fs::write(config.path().join("secrets.sops.yml"), "").unwrap();
+    let output = run_without_sops(&config, &["call", "test", "echo", PAYLOAD], 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("error: sops is not on PATH"), "{stderr}");
+}
+
+#[tokio::test]
+async fn unknown_reference_namespace_is_a_config_error() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, "headers:\n  X-Domain: ${var:domain}\n");
+    let output = run_without_sops(&config, &["list"], 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("test.yml"), "{stderr}");
+    assert!(
+        stderr.contains("unknown reference namespace \"var\""),
+        "{stderr}"
+    );
+}
+
+async fn run_without_sops(config: &TempDir, args: &[&str], code: i32) -> Output {
+    let output = connector_command(config, args)
+        .env("PATH", config.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{args:?}\n{output:?}");
+    output
 }

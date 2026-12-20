@@ -1,19 +1,55 @@
 pub mod mcp;
+pub mod template;
 
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use http::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
 
+use template::Template;
+
+/// A connector as written in its file. Values may hold unresolved references.
 #[derive(Debug)]
 pub struct Connector {
     pub path: PathBuf,
+    pub url: Template,
+    pub headers: BTreeMap<String, Template>,
+}
+
+/// A connector with its references resolved. It holds secret values, so it
+/// deliberately has no `Debug` and must not be printed.
+pub struct Endpoint {
     pub url: Url,
+    pub headers: HashMap<HeaderName, HeaderValue>,
+}
+
+impl Connector {
+    /// Resolves references, calling `secret` for each `${secret:...}` key.
+    /// Errors name the field, never the resolved value.
+    pub fn resolve(&self, mut secret: impl FnMut(&str) -> Result<String>) -> Result<Endpoint> {
+        let url = parse_url(&self.url.render(&mut secret)?)
+            .with_context(|| format!("invalid URL {} in {}", self.url, self.path.display()))?;
+        let mut headers = HashMap::new();
+        for (name, value) in &self.headers {
+            let mut value =
+                HeaderValue::try_from(value.render(&mut secret)?).with_context(|| {
+                    format!(
+                        "invalid value for header {name:?} in {}",
+                        self.path.display()
+                    )
+                })?;
+            value.set_sensitive(true);
+            headers.insert(HeaderName::try_from(name.as_str())?, value);
+        }
+        Ok(Endpoint { url, headers })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -22,6 +58,8 @@ struct ConnectorFile {
     #[serde(rename = "type")]
     kind: ConnectorType,
     url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,17 +128,38 @@ pub fn list_names(directory: &Path) -> Result<Vec<String>> {
 }
 
 fn parse(path: PathBuf, data: &str) -> Result<Connector> {
-    let url =
-        parse_url(data).with_context(|| format!("invalid connector file {}", path.display()))?;
-    Ok(Connector { path, url })
+    let (url, headers) =
+        parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
+    Ok(Connector { path, url, headers })
 }
 
-fn parse_url(data: &str) -> Result<Url> {
+fn parse_file(data: &str) -> Result<(Template, BTreeMap<String, Template>)> {
     let ConnectorFile {
         kind: ConnectorType::Mcp,
         url,
+        headers,
     } = serde_saphyr::from_str(data)?;
-    let url = Url::parse(&url).context("invalid MCP URL")?;
+    let url = Template::parse(&url).context("invalid URL")?;
+    // Without references the URL can be checked now, before any network use.
+    if let Some(literal) = url.as_literal() {
+        parse_url(&literal)?;
+    }
+    let mut names = HashSet::new();
+    let mut templates = BTreeMap::new();
+    for (name, value) in headers {
+        let header = HeaderName::try_from(name.as_str())
+            .with_context(|| format!("invalid header name {name:?}"))?;
+        // Header names ignore case, so `Authorization` and `authorization` clash.
+        ensure!(names.insert(header), "header {name:?} is set twice");
+        let value = Template::parse(&value)
+            .with_context(|| format!("invalid value for header {name:?}"))?;
+        templates.insert(name, value);
+    }
+    Ok((url, templates))
+}
+
+fn parse_url(url: &str) -> Result<Url> {
+    let url = Url::parse(url).context("invalid MCP URL")?;
     ensure!(
         matches!(url.scheme(), "http" | "https"),
         "MCP URL must use HTTP or HTTPS"
@@ -123,7 +182,90 @@ mod tests {
     fn parses_mcp_connector() {
         let connector = parse(FILE.into(), VALID).unwrap();
         assert_eq!(connector.path, Path::new(FILE));
-        assert_eq!(connector.url.as_str(), "https://mcp.deepwiki.com/mcp");
+        assert_eq!(connector.url.to_string(), "https://mcp.deepwiki.com/mcp");
+        assert!(connector.headers.is_empty());
+    }
+
+    #[test]
+    fn resolves_url_and_header_references() {
+        let data = "type: mcp\nurl: https://example.com/${secret:path}\nheaders:\n  Authorization: Bearer ${secret:token}\n  X-Literal: $${x}\n";
+        let connector = parse(FILE.into(), data).unwrap();
+        assert_eq!(
+            connector.headers["Authorization"].to_string(),
+            "Bearer ${secret:token}"
+        );
+        let mut keys = Vec::new();
+        let endpoint = connector
+            .resolve(|key| {
+                keys.push(key.to_owned());
+                Ok(format!("{key}-value"))
+            })
+            .unwrap();
+        assert_eq!(keys, ["path", "token"]);
+        assert_eq!(endpoint.url.as_str(), "https://example.com/path-value");
+        assert_eq!(
+            endpoint.headers[&HeaderName::from_static("authorization")],
+            "Bearer token-value"
+        );
+        assert!(endpoint.headers[&HeaderName::from_static("authorization")].is_sensitive());
+        assert_eq!(
+            endpoint.headers[&HeaderName::from_static("x-literal")],
+            "${x}"
+        );
+    }
+
+    #[test]
+    fn resolve_errors_name_the_field_but_not_the_value() {
+        let data = "type: mcp\nurl: ${secret:url}\nheaders:\n  X-Key: ${secret:key}\n";
+        let connector = parse(FILE.into(), data).unwrap();
+        for (url, field) in [
+            ("ftp://hunter2", "${secret:url}"),
+            ("https://example.com", "X-Key"),
+        ] {
+            let error = connector
+                .resolve(|key| {
+                    Ok(if key == "url" {
+                        url.into()
+                    } else {
+                        "bad\nhunter2".into()
+                    })
+                })
+                .err()
+                .unwrap();
+            let message = format!("{error:#}");
+            assert!(message.contains(field), "{message}");
+            assert!(message.contains(FILE), "{message}");
+            assert!(!message.contains("hunter2"), "{message}");
+        }
+
+        let error = connector
+            .resolve(|key| anyhow::bail!("secret {key:?} not found"))
+            .err()
+            .unwrap();
+        assert_eq!(format!("{error:#}"), "secret \"url\" not found");
+    }
+
+    #[test]
+    fn rejects_bad_headers_and_references_at_load() {
+        for (data, expected) in [
+            ("headers:\n  Bad Name: x\n", "invalid header name"),
+            ("headers:\n  X: ${var:x}\n", "unknown reference namespace"),
+            ("headers:\n  X: a\n  x: b\n", "set twice"),
+            ("headers: [x]\n", "headers"),
+        ] {
+            let error = parse(FILE.into(), &format!("{VALID}{data}")).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(FILE), "{message}");
+            assert!(message.contains(expected), "{message}");
+        }
+        let error = parse(FILE.into(), "type: mcp\nurl: https://${var:x}/mcp\n").unwrap_err();
+        assert!(format!("{error:#}").contains("unknown reference namespace"));
+    }
+
+    #[test]
+    fn checks_urls_with_references_only_after_resolving() {
+        let connector = parse(FILE.into(), "type: mcp\nurl: ${secret:url}\n").unwrap();
+        assert!(connector.resolve(|_| Ok("relative".into())).is_err());
     }
 
     #[test]

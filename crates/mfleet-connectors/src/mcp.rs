@@ -2,11 +2,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rmcp::{
-    RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService,
-    transport::StreamableHttpClientTransport,
+    RoleClient, ServiceExt,
+    model::CallToolRequestParams,
+    service::{ClientInitializeError, RunningService},
+    transport::{
+        StreamableHttpClientTransport,
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
+    },
 };
 use tokio::time::timeout;
-use url::Url;
+
+use crate::Endpoint;
 
 pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 
@@ -18,12 +24,27 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    pub async fn connect(url: &Url) -> Result<Self> {
-        let transport = StreamableHttpClientTransport::from_uri(url.as_str());
-        let service = timeout(DISCOVERY_TIMEOUT, ().serve(transport))
+    /// Connects to the endpoint. Errors do not name the URL, since it may hold
+    /// a secret; the caller adds the URL as written in the connector file.
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.as_str())
+            .custom_headers(endpoint.headers.clone());
+        let transport = StreamableHttpClientTransport::from_config(config);
+        let service = match timeout(DISCOVERY_TIMEOUT, ().serve(transport))
             .await
-            .with_context(|| format!("timed out connecting to {url}"))?
-            .with_context(|| format!("could not connect to {url}"))?;
+            .context("timed out")?
+        {
+            Ok(service) => service,
+            Err(error) => {
+                return Err(match rejected_status(&error) {
+                    Some(status) => anyhow::Error::new(error).context(format!(
+                        "the server rejected the credentials (HTTP {status}); \
+                         the token may be wrong or expired"
+                    )),
+                    None => error.into(),
+                });
+            }
+        };
         Ok(Self { service })
     }
 
@@ -56,5 +77,31 @@ impl McpClient {
             .service
             .close_with_timeout(Duration::from_secs(2))
             .await;
+    }
+}
+
+/// Returns 401 or 403 when the server refused the request's credentials.
+fn rejected_status(error: &ClientInitializeError) -> Option<u16> {
+    let ClientInitializeError::TransportError { error, .. } = error else {
+        return None;
+    };
+    match error
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()?
+    {
+        StreamableHttpError::AuthRequired(_) => Some(401),
+        StreamableHttpError::InsufficientScope(_) => Some(403),
+        // Without a WWW-Authenticate challenge, rmcp keeps only the status line.
+        StreamableHttpError::UnexpectedServerResponse(message)
+            if message.starts_with("HTTP 401 ") =>
+        {
+            Some(401)
+        }
+        StreamableHttpError::UnexpectedServerResponse(message)
+            if message.starts_with("HTTP 403 ") =>
+        {
+            Some(403)
+        }
+        _ => None,
     }
 }
