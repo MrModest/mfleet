@@ -8,10 +8,10 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tokio::{task::JoinSet, time::timeout};
 
-use mfleet_connectors::cache::{ToolCache, ToolSummary};
+use mfleet_connectors::{cache::ToolSummary, oauth::LoginState};
 use mfleet_secrets::Secrets;
 
 use super::{CliResult, Failure, ResultExt, Target, config_dir, connect, load_target};
@@ -28,7 +28,7 @@ struct Match<'a> {
 
 #[derive(Serialize)]
 struct Problem {
-    #[serde(skip)]
+    #[serde(serialize_with = "serialize_kind")]
     kind: Failure,
     connector: Option<String>,
     reason: String,
@@ -77,7 +77,7 @@ impl Search {
             self.problems.push(Problem {
                 kind,
                 connector: Some(name.clone()),
-                reason: problem_reason(&error),
+                reason: connector_reason(kind, &error),
                 fix: connector_fix(kind, &name),
                 tools_searched: tools.is_some(),
                 cached_age_seconds: cache_used.as_ref().map(|cache| cache.age.as_secs()),
@@ -200,7 +200,6 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
     }
 
     let secrets = Secrets::from_config_dir(&dir);
-    let cache_dir = mfleet_config::cache_dir();
     let mut pending = JoinSet::new();
     for name in names {
         let name = match name {
@@ -238,8 +237,7 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
                 continue;
             }
         };
-        let cache = cache_dir.as_deref().map(|dir| target.tool_cache(dir));
-        pending.spawn(refresh_tools(target, cache, refresh));
+        pending.spawn(refresh_tools(target, refresh));
         if pending.len() == PARALLEL_REFRESHES
             && let Some(result) = pending.join_next().await
         {
@@ -252,16 +250,27 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
     Ok(())
 }
 
-async fn refresh_tools(mut target: Target, cache: Option<ToolCache>, refresh: bool) -> Completed {
+async fn refresh_tools(mut target: Target, refresh: bool) -> Completed {
+    let cache = target.cache.take();
     let cached = cache
         .as_ref()
         .and_then(|cache| cache.read(SystemTime::now()));
     if !refresh && cached.as_ref().is_some_and(|tools| tools.is_fresh()) {
+        // A fresh list can be searched, but a connector that needs a login is
+        // still broken, so say so instead of letting the cache hide it.
+        let result = check_login(&target);
+        let cache_used = cached
+            .as_ref()
+            .filter(|_| result.is_err())
+            .map(|entry| CacheUse {
+                age: entry.age,
+                stale: false,
+            });
         return Completed {
             name: target.name,
             tools: cached.map(|entry| entry.tools),
-            result: Ok(()),
-            cache_used: None,
+            result,
+            cache_used,
         };
     }
 
@@ -305,6 +314,47 @@ async fn refresh_tools(mut target: Target, cache: Option<ToolCache>, refresh: bo
     }
 }
 
+/// Reads an OAuth connector's login state from the token file, without
+/// contacting any server. Search never starts a login: it reports one is needed.
+fn check_login(target: &Target) -> CliResult<()> {
+    let Some(tokens) = &target.tokens else {
+        return Ok(());
+    };
+    match tokens.state() {
+        Ok(LoginState::LoginRequired) => Err((Failure::Login, anyhow!(LOGIN_REQUIRED))),
+        Ok(_) => Ok(()),
+        // The error may quote the token file, so it says only that it failed.
+        Err(_) => Err((
+            Failure::Config,
+            anyhow!("could not read the stored OAuth login"),
+        )),
+    }
+}
+
+const LOGIN_REQUIRED: &str = "login required: no valid authorization is stored";
+
+fn connector_reason(kind: Failure, error: &anyhow::Error) -> String {
+    match kind {
+        // The error carries the fix, which has a field of its own.
+        Failure::Login => LOGIN_REQUIRED.into(),
+        _ => problem_reason(error),
+    }
+}
+
+fn kind_name(kind: Failure) -> &'static str {
+    match kind {
+        Failure::Login => "login_required",
+        Failure::Connection => "unreachable",
+        Failure::Config => "config",
+        Failure::Operation => "cache",
+        Failure::Usage => "usage",
+    }
+}
+
+fn serialize_kind<S: Serializer>(kind: &Failure, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(kind_name(*kind))
+}
+
 fn problem_reason(error: &anyhow::Error) -> String {
     one_line(&format!("{error:#}"))
 }
@@ -321,8 +371,12 @@ fn connector_fix(kind: Failure, name: &str) -> String {
             "fix the connector configuration and any referenced secrets, then run `mfleet connector show {}`.",
             shell_arg(name),
         )),
-        Failure::Connection | Failure::Login => fix(format_args!(
+        Failure::Connection => fix(format_args!(
             "restore server reachability or update the connector credentials. Check the connector with `mfleet connector show {}`.",
+            shell_arg(name),
+        )),
+        Failure::Login => fix(format_args!(
+            "run: mfleet connector login {}",
             shell_arg(name),
         )),
     }
@@ -385,7 +439,14 @@ fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> 
                 } else {
                     "cached"
                 };
-                writeln!(out, "    Used {freshness} tools ({seconds} seconds old).")?;
+                let login = match problem.kind {
+                    Failure::Login => " Login is required.",
+                    _ => "",
+                };
+                writeln!(
+                    out,
+                    "    Used {freshness} tools ({seconds} seconds old).{login}"
+                )?;
             } else if !problem.tools_searched {
                 writeln!(out, "    Tools could not be searched.")?;
             }

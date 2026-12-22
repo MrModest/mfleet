@@ -163,6 +163,9 @@ struct Target {
     endpoint: Endpoint,
     /// Set when the connector uses OAuth.
     tokens: Option<TokenStore>,
+    /// Keyed on the endpoint as resolved, before an OAuth access token joins
+    /// its headers: the token changes on every refresh and must not change the key.
+    cache: Option<ToolCache>,
 }
 
 fn tokens(target: &Target) -> CliResult<&TokenStore> {
@@ -229,25 +232,23 @@ fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Op
         Some(_) => Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?),
         None => None,
     };
+    let cache = mfleet_config::cache_dir().map(|dir| ToolCache::new(&dir, name, &endpoint));
     Ok(Some(Target {
         name: name.to_owned(),
         connector,
         endpoint,
         tokens,
+        cache,
     }))
 }
 
 impl Target {
-    fn tool_cache(&self, cache_dir: &Path) -> ToolCache {
-        ToolCache::new(cache_dir, &self.name, &self.endpoint)
-    }
-
     fn cache_tools(&self, tools: &[Tool]) {
-        let Some(dir) = mfleet_config::cache_dir() else {
+        let Some(cache) = &self.cache else {
             return;
         };
         let summaries: Vec<_> = tools.iter().map(ToolSummary::from).collect();
-        if let Err(error) = self.tool_cache(&dir).write(&summaries, SystemTime::now()) {
+        if let Err(error) = cache.write(&summaries, SystemTime::now()) {
             eprintln!("warning: connector {:?}: {error:#}", self.name);
         }
     }

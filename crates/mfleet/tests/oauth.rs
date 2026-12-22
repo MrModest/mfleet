@@ -111,6 +111,7 @@ type Shared = Arc<Mutex<AuthState>>;
 struct Fixture {
     config: TempDir,
     state: TempDir,
+    cache: TempDir,
     auth: Shared,
 }
 
@@ -168,6 +169,7 @@ async fn serve(connector_auth: &str) -> Fixture {
     Fixture {
         config,
         state: tempfile::tempdir().unwrap(),
+        cache: tempfile::tempdir().unwrap(),
         auth,
     }
 }
@@ -345,6 +347,7 @@ fn command(fixture: &Fixture, args: &[&str]) -> Command {
     command
         .env("MFLEET_CONFIG_DIR", fixture.config.path())
         .env("MFLEET_STATE_DIR", fixture.state.path())
+        .env("MFLEET_CACHE_DIR", fixture.cache.path())
         .env("NO_PROXY", "127.0.0.1")
         .env("SOPS_AGE_KEY_FILE", fixture.config.path().join("age.key"))
         .env_remove("SOPS_AGE_KEY")
@@ -907,4 +910,214 @@ async fn state_dir_falls_back_to_xdg_state_home_then_home() {
         assert!(dirs.path().join(file).is_file(), "{variable}: {file}");
     }
     assert!(!fixture.state.path().join("tokens.sops.yml").exists());
+}
+
+// Search: a connector that needs a login must show up in the result.
+
+const NEEDS_LOGIN_FIX: &str = "Stop and ask the user to run: mfleet connector login";
+
+/// Adds another OAuth connector for the same server. It has no login.
+fn add_connector(fixture: &Fixture, name: &str) {
+    let base = fixture.with(|auth| auth.base.clone());
+    let file = fixture.config.path().join(format!("connectors/{name}.yml"));
+    fs::write(file, format!("type: mcp\nurl: {base}/mcp\nauth: oauth\n")).unwrap();
+}
+
+fn report(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn tool_cache_file(fixture: &Fixture, name: &str) -> std::path::PathBuf {
+    fixture
+        .cache
+        .path()
+        .join(format!("connector-tools-v1/{name}.json"))
+}
+
+fn fetched_at(fixture: &Fixture, name: &str) -> u64 {
+    let entry: Value =
+        serde_json::from_slice(&fs::read(tool_cache_file(fixture, name)).unwrap()).unwrap();
+    entry["fetched_at"].as_u64().unwrap()
+}
+
+fn make_cache_stale(fixture: &Fixture, name: &str) {
+    let file = tool_cache_file(fixture, name);
+    let mut entry: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    entry["fetched_at"] = json!(1);
+    fs::write(file, serde_json::to_vec(&entry).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn search_reports_a_connector_that_needs_login_next_to_a_healthy_one() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    add_connector(&fixture, "needy");
+    login(&fixture, 0).await;
+    let registrations = fixture.with(|auth| auth.registrations);
+
+    let output = run(&fixture, &["search", "echo"], 0).await;
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with("test  echo  Echo a message.\n\nConnector problems\n  needy: "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "    Tools could not be searched.\n    Stop and ask the user to run: mfleet connector login needy\n"
+        ),
+        "{stdout}"
+    );
+    // Search never starts a login.
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(fixture.with(|auth| auth.registrations), registrations);
+
+    let output = run(&fixture, &["search", "echo", "--json"], 0).await;
+    let report = report(&output);
+    assert_eq!(report["results"].as_array().unwrap().len(), 1);
+    assert_eq!(report["results"][0]["connector"], "test");
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{report}");
+    assert_eq!(problems[0]["kind"], "login_required");
+    assert_eq!(problems[0]["connector"], "needy");
+    assert_eq!(problems[0]["fix"], format!("{NEEDS_LOGIN_FIX} needy"));
+    assert_eq!(problems[0]["tools_searched"], false);
+    assert!(problems[0]["cached_age_seconds"].is_null());
+}
+
+#[tokio::test]
+async fn search_exits_five_when_login_is_the_only_obstacle() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    let output = run(&fixture, &["search", "echo"], 5).await;
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with("Connector problems\n  test: login required"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("{NEEDS_LOGIN_FIX} test\n")),
+        "{stdout}"
+    );
+    assert_eq!(text(&output.stderr), "");
+
+    let output = run(&fixture, &["search", "echo", "--json"], 5).await;
+    let report = report(&output);
+    assert_eq!(report["results"], json!([]));
+    assert_eq!(report["problems"][0]["kind"], "login_required");
+    assert_eq!(fixture.with(|auth| auth.registrations), 0);
+}
+
+#[tokio::test]
+async fn search_uses_a_cached_list_but_still_says_login_is_required() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    login(&fixture, 0).await;
+    run(&fixture, &["show", "test"], 0).await;
+    run(&fixture, &["logout", "test"], 0).await;
+
+    // A fresh list does not hide the missing login.
+    let output = run(&fixture, &["search", "echo"], 0).await;
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with(
+            "test  echo  Echo a message.\n\nConnector problems\n  test: login required"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("    Used cached tools (")
+            && stdout.contains(" seconds old). Login is required.\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("{NEEDS_LOGIN_FIX} test\n")),
+        "{stdout}"
+    );
+
+    make_cache_stale(&fixture, "test");
+    let output = run(&fixture, &["search", "echo"], 0).await;
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("    Used stale cached tools (")
+            && stdout.contains(" seconds old). Login is required.\n"),
+        "{stdout}"
+    );
+    let output = run(&fixture, &["search", "echo", "--refresh", "--json"], 0).await;
+    let report = report(&output);
+    assert_eq!(report["results"][0]["tool"], "echo");
+    let problem = &report["problems"][0];
+    assert_eq!(problem["kind"], "login_required");
+    assert_eq!(problem["tools_searched"], true);
+    assert!(problem["cached_age_seconds"].as_u64().unwrap() >= 86_400);
+}
+
+#[tokio::test]
+async fn a_failed_token_refresh_is_an_unreachable_connector_not_a_login() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    fixture.with(|auth| auth.expires_in = 0);
+    login(&fixture, 0).await;
+    fixture.with(|auth| auth.refresh_mode = RefreshMode::Fail);
+
+    // The server's reply quotes the refresh token; run() checks that no
+    // token reaches stdout or stderr.
+    let output = run(&fixture, &["search", "echo", "--json"], 4).await;
+    let report = report(&output);
+    let problem = &report["problems"][0];
+    assert_eq!(problem["kind"], "unreachable");
+    assert!(
+        problem["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not refresh the OAuth access token"),
+        "{report}"
+    );
+    assert!(
+        !problem["fix"].as_str().unwrap().contains("login"),
+        "{report}"
+    );
+
+    // A rejected refresh token is a login problem.
+    fixture.with(|auth| auth.refresh_mode = RefreshMode::Reject);
+    let output = run(&fixture, &["search", "echo", "--json"], 5).await;
+    assert_eq!(report_kind(&output), "login_required");
+}
+
+fn report_kind(output: &Output) -> String {
+    report(output)["problems"][0]["kind"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn show_and_call_help_refresh_the_cache_that_search_reads() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    login(&fixture, 0).await;
+    run(&fixture, &["show", "test"], 0).await;
+    make_cache_stale(&fixture, "test");
+    run(&fixture, &["call", "test", "echo", "--help"], 0).await;
+    assert!(fetched_at(&fixture, "test") > 1);
+    make_cache_stale(&fixture, "test");
+    run(&fixture, &["show", "test"], 0).await;
+    assert!(fetched_at(&fixture, "test") > 1);
+
+    // The access token changes on every refresh but not the cache key, so
+    // search reads the list show wrote without contacting the server.
+    fixture.with(|auth| auth.access.clear());
+    let output = run(&fixture, &["search", "echo", "--json"], 0).await;
+    let report = report(&output);
+    assert_eq!(report["results"][0]["tool"], "echo");
+    assert_eq!(report["problems"], json!([]));
 }

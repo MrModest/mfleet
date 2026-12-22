@@ -1061,6 +1061,7 @@ async fn search_reports_stale_cache_when_the_server_is_down() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let problem = &report["problems"][0];
     assert_eq!(problem["connector"], "test");
+    assert_eq!(problem["kind"], "unreachable");
     assert_eq!(problem["tools_searched"], true);
     assert!(problem["cached_age_seconds"].as_u64().unwrap() >= 86_400);
 }
