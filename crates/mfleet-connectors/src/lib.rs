@@ -1,4 +1,5 @@
 pub mod mcp;
+pub mod oauth;
 pub mod template;
 
 use std::{
@@ -22,6 +23,22 @@ pub struct Connector {
     pub path: PathBuf,
     pub url: Template,
     pub headers: BTreeMap<String, Template>,
+    /// Set when the server needs an OAuth login (`auth: oauth`).
+    pub auth: Option<OAuth>,
+}
+
+/// OAuth settings from the connector file. Without a client ID, mfleet
+/// registers itself with the authorization server.
+#[derive(Debug)]
+pub struct OAuth {
+    pub client_id: Option<String>,
+    pub client_secret: Option<Template>,
+}
+
+/// A pre-registered OAuth client with its secret resolved.
+pub(crate) struct OAuthClient {
+    pub(crate) client_id: Option<String>,
+    pub(crate) client_secret: Option<String>,
 }
 
 /// A connector with its references resolved. It holds secret values, so it
@@ -30,8 +47,9 @@ pub struct Endpoint {
     pub url: Url,
     pub headers: HashMap<HeaderName, HeaderValue>,
     /// Every secret value as inserted, raw and URL-encoded, so McpClient can
-    /// redact them.
+    /// redact them. OAuth tokens join them once they are loaded.
     pub(crate) secrets: Vec<String>,
+    pub(crate) oauth: Option<OAuthClient>,
 }
 
 /// Everything except RFC 3986 unreserved characters gets percent-encoded.
@@ -78,10 +96,28 @@ impl Connector {
             value.set_sensitive(true);
             headers.insert(HeaderName::try_from(name.as_str())?, value);
         }
+        let oauth = match &self.auth {
+            Some(auth) => {
+                let client_secret = match &auth.client_secret {
+                    Some(template) => {
+                        let value = template.render(&mut |key| secret(key))?;
+                        secrets.push(value.clone());
+                        Some(value)
+                    }
+                    None => None,
+                };
+                Some(OAuthClient {
+                    client_id: auth.client_id.clone(),
+                    client_secret,
+                })
+            }
+            None => None,
+        };
         Ok(Endpoint {
             url,
             headers,
             secrets,
+            oauth,
         })
     }
 }
@@ -94,6 +130,34 @@ struct ConnectorFile {
     url: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    auth: Option<AuthFile>,
+}
+
+/// `auth: oauth`, or `auth: {oauth: {client_id: ..., client_secret: ...}}`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AuthFile {
+    Kind(AuthKind),
+    Client(OAuthTable),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuthKind {
+    Oauth,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OAuthTable {
+    oauth: OAuthFile,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OAuthFile {
+    client_id: String,
+    client_secret: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,16 +226,24 @@ pub fn list_names(directory: &Path) -> Result<Vec<String>> {
 }
 
 fn parse(path: PathBuf, data: &str) -> Result<Connector> {
-    let (url, headers) =
+    let (url, headers, auth) =
         parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
-    Ok(Connector { path, url, headers })
+    Ok(Connector {
+        path,
+        url,
+        headers,
+        auth,
+    })
 }
 
-fn parse_file(data: &str) -> Result<(Template, BTreeMap<String, Template>)> {
+type Parsed = (Template, BTreeMap<String, Template>, Option<OAuth>);
+
+fn parse_file(data: &str) -> Result<Parsed> {
     let ConnectorFile {
         kind: ConnectorType::Mcp,
         url,
         headers,
+        auth,
     } = serde_saphyr::from_str(data)?;
     let url = Template::parse(&url).context("invalid URL")?;
     // Without references the URL can be checked now, before any network use.
@@ -198,7 +270,25 @@ fn parse_file(data: &str) -> Result<(Template, BTreeMap<String, Template>)> {
             .with_context(|| format!("invalid value for header {name:?}"))?;
         templates.insert(name, value);
     }
-    Ok((url, templates))
+    let auth = match auth {
+        None => None,
+        Some(AuthFile::Kind(AuthKind::Oauth)) => Some(OAuth {
+            client_id: None,
+            client_secret: None,
+        }),
+        Some(AuthFile::Client(OAuthTable { oauth })) => Some(OAuth {
+            client_id: Some(oauth.client_id),
+            client_secret: oauth
+                .client_secret
+                .map(|value| Template::parse(&value).context("invalid client_secret"))
+                .transpose()?,
+        }),
+    };
+    ensure!(
+        auth.is_none() || !names.contains(&http::header::AUTHORIZATION),
+        "auth and an Authorization header cannot be used together"
+    );
+    Ok((url, templates, auth))
 }
 
 /// Headers that rmcp or reqwest set themselves, in lowercase.
@@ -411,6 +501,61 @@ mod tests {
         // Dot segments written in the file stay allowed.
         let connector = parse(FILE.into(), "type: mcp\nurl: https://x/a/../mcp\n").unwrap();
         assert!(connector.resolve(|_| unreachable!()).is_ok());
+    }
+
+    #[test]
+    fn parses_oauth_settings() {
+        let connector = parse(FILE.into(), &format!("{VALID}auth: oauth\n")).unwrap();
+        let auth = connector.auth.unwrap();
+        assert!(auth.client_id.is_none() && auth.client_secret.is_none());
+
+        let data = format!(
+            "{VALID}auth:\n  oauth:\n    client_id: mfleet-app\n    client_secret: ${{secret:app.secret}}\n"
+        );
+        let connector = parse(FILE.into(), &data).unwrap();
+        let auth = connector.auth.as_ref().unwrap();
+        assert_eq!(auth.client_id.as_deref(), Some("mfleet-app"));
+        assert_eq!(
+            auth.client_secret.as_ref().unwrap().to_string(),
+            "${secret:app.secret}"
+        );
+        let endpoint = connector.resolve(|_| Ok("s3cret".into())).unwrap();
+        let client = endpoint.oauth.unwrap();
+        assert_eq!(client.client_id.as_deref(), Some("mfleet-app"));
+        assert_eq!(client.client_secret.as_deref(), Some("s3cret"));
+        assert_eq!(endpoint.secrets, ["s3cret"]);
+
+        let data = format!("{VALID}auth:\n  oauth:\n    client_id: app\n");
+        let auth = parse(FILE.into(), &data).unwrap().auth.unwrap();
+        assert!(auth.client_secret.is_none());
+        assert!(parse(FILE.into(), VALID).unwrap().auth.is_none());
+    }
+
+    #[test]
+    fn rejects_bad_oauth_settings() {
+        for (data, expected) in [
+            (
+                "auth: oauth\nheaders:\n  authorization: Bearer x\n",
+                "cannot be used together",
+            ),
+            ("auth: basic\n", "auth"),
+            ("auth:\n  oauth:\n    client_secret: x\n", "auth"),
+            ("auth:\n  oauth:\n    client_id: a\n    extra: b\n", "auth"),
+            (
+                "auth:\n  oauth:\n    client_id: a\n    client_secret: ${var:x}\n",
+                "unknown reference namespace",
+            ),
+        ] {
+            let error = parse(FILE.into(), &format!("{VALID}{data}")).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{data}: {message}");
+        }
+        // Other headers are fine alongside OAuth.
+        parse(
+            FILE.into(),
+            &format!("{VALID}auth: oauth\nheaders:\n  X-Team: a\n"),
+        )
+        .unwrap();
     }
 
     #[test]

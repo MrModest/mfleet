@@ -2,7 +2,8 @@ use std::{
     future::Future,
     io::{self, Read, Write},
     path::PathBuf,
-    process::ExitCode,
+    process::{self, ExitCode, Stdio},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -12,8 +13,14 @@ use serde_json::Value;
 use mfleet_connectors::{
     Connector, Endpoint,
     mcp::{CallToolResult, ContentBlock, JsonObject, McpClient},
+    oauth::{self, Login, LoginRequired, LoginState, TokenStore},
 };
 use mfleet_secrets::Secrets;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::timeout,
+};
 
 use super::{CliResult, Failure, ResultExt};
 
@@ -21,8 +28,12 @@ use super::{CliResult, Failure, ResultExt};
 pub enum Command {
     /// List configured connectors.
     List,
-    /// Show a connector's configuration, reachability, and tools.
+    /// Show a connector's configuration, login state, reachability, and tools.
     Show { name: String },
+    /// Log in to a connector that uses OAuth.
+    Login { name: String },
+    /// Delete a connector's stored OAuth tokens.
+    Logout { name: String },
     /// Call a connector tool.
     #[command(
         disable_help_flag = true,
@@ -57,8 +68,24 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Show { name } => {
+            let mut target = load(&name)?;
+            run_network(show(&mut target))
+        }
+        Command::Login { name } => {
             let target = load(&name)?;
-            run_network(show(&target))
+            run_network(login(&target))
+        }
+        Command::Logout { name } => {
+            let target = load(&name)?;
+            let removed = tokens(&target)?.logout().code(Failure::Operation)?;
+            let mut stdout = io::stdout().lock();
+            if removed {
+                writeln!(stdout, "Logged out of {name}.")
+            } else {
+                writeln!(stdout, "{name} had no stored tokens.")
+            }
+            .code(Failure::Operation)?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Call {
             name: Some(name),
@@ -66,8 +93,8 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             help: true,
             ..
         } => {
-            let target = load(&name)?;
-            run_network(help_for_tool(&target, &tool))
+            let mut target = load(&name)?;
+            run_network(help_for_tool(&mut target, &tool))
         }
         Command::Call { help: true, .. } => {
             let mut cli = crate::Cli::command();
@@ -87,8 +114,8 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             help: false,
         } => {
             let args = parse_payload(payload).code(Failure::Usage)?;
-            let target = load(&name)?;
-            run_network(call(&target, tool, args, json))
+            let mut target = load(&name)?;
+            run_network(call(&mut target, tool, args, json))
         }
         Command::Call { .. } => Err((
             Failure::Usage,
@@ -108,8 +135,44 @@ fn config_dir() -> CliResult<PathBuf> {
 
 /// A loaded connector together with its resolved endpoint.
 struct Target {
+    name: String,
     connector: Connector,
     endpoint: Endpoint,
+    /// Set when the connector uses OAuth.
+    tokens: Option<TokenStore>,
+}
+
+fn tokens(target: &Target) -> CliResult<&TokenStore> {
+    target.tokens.as_ref().ok_or_else(|| {
+        (
+            Failure::Config,
+            anyhow!(
+                "connector {:?} does not use OAuth; add `auth: oauth` to {}",
+                target.name,
+                target.connector.path.display()
+            ),
+        )
+    })
+}
+
+/// Opens the token store, checking first that tokens can be encrypted.
+fn open_tokens(config_dir: &std::path::Path, name: &str) -> Result<TokenStore> {
+    let recipients = mfleet_secrets::age_recipients(config_dir)?;
+    let state_dir = mfleet_config::state_dir()
+        .context("could not resolve the state directory; set MFLEET_STATE_DIR")?;
+    Ok(TokenStore::new(&state_dir, name, recipients))
+}
+
+/// Exit 5 with a login hint when the connector needs a login, else exit 4.
+fn network_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Error) {
+    if error.downcast_ref::<LoginRequired>().is_some() {
+        (
+            Failure::Login,
+            anyhow!("connector {name:?} needs authorization\n  run: mfleet connector login {name}"),
+        )
+    } else {
+        (Failure::Connection, error)
+    }
 }
 
 fn load(name: &str) -> CliResult<Target> {
@@ -120,9 +183,15 @@ fn load(name: &str) -> CliResult<Target> {
         let endpoint = connector
             .resolve(|key| secrets.get(key))
             .code(Failure::Config)?;
+        let tokens = match connector.auth {
+            Some(_) => Some(open_tokens(&config_dir, name).code(Failure::Config)?),
+            None => None,
+        };
         return Ok(Target {
+            name: name.to_owned(),
             connector,
             endpoint,
+            tokens,
         });
     }
     let directory = config_dir.join("connectors");
@@ -147,13 +216,18 @@ fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T>
     runtime.block_on(operation)
 }
 
-/// McpClient redacts secret values from its errors and replies, so what this
-/// command prints is safe for agents to read.
-async fn connect(target: &Target) -> CliResult<McpClient> {
+/// McpClient redacts secret values, OAuth tokens included, from its errors
+/// and replies, so what this command prints is safe for agents to read.
+async fn connect(target: &mut Target) -> CliResult<McpClient> {
+    if let Some(tokens) = &target.tokens {
+        oauth::authorize(&mut target.endpoint, tokens)
+            .await
+            .map_err(|error| network_failure(&target.name, error))?;
+    }
     McpClient::connect(&target.endpoint)
         .await
         .with_context(|| format!("could not connect to {}", target.connector.url))
-        .code(Failure::Connection)
+        .map_err(|error| network_failure(&target.name, error))
 }
 
 fn parse_payload(mut payload: String) -> Result<JsonObject> {
@@ -170,7 +244,7 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
     Ok(object)
 }
 
-async fn show(target: &Target) -> CliResult<ExitCode> {
+async fn show(target: &mut Target) -> CliResult<ExitCode> {
     let connector = &target.connector;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", connector.path.display()).code(Failure::Operation)?;
@@ -183,7 +257,30 @@ async fn show(target: &Target) -> CliResult<ExitCode> {
             writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
         }
     }
+    if let (Some(auth), Some(tokens)) = (&connector.auth, &target.tokens) {
+        writeln!(stdout, "Auth: oauth").code(Failure::Operation)?;
+        if let Some(client_id) = &auth.client_id {
+            writeln!(stdout, "  Client ID: {client_id}").code(Failure::Operation)?;
+        }
+        if let Some(secret) = &auth.client_secret {
+            writeln!(stdout, "  Client secret: {secret}").code(Failure::Operation)?;
+        }
+        let state = match tokens.state().code(Failure::Config)? {
+            LoginState::LoggedIn => "logged in".to_owned(),
+            LoginState::Refreshable => "access token expired, will refresh".to_owned(),
+            LoginState::LoginRequired => {
+                format!(
+                    "login required (run: mfleet connector login {})",
+                    target.name
+                )
+            }
+        };
+        writeln!(stdout, "Login: {state}").code(Failure::Operation)?;
+    }
+    stdout.flush().code(Failure::Operation)?;
+    drop(stdout);
     let client = connect(target).await;
+    let mut stdout = io::stdout().lock();
     writeln!(
         stdout,
         "Reachable: {}",
@@ -193,7 +290,7 @@ async fn show(target: &Target) -> CliResult<ExitCode> {
     let client = client?;
     let tools = client.list_tools().await;
     client.close().await;
-    let tools = tools.code(Failure::Connection)?;
+    let tools = tools.map_err(|error| network_failure(&target.name, error))?;
 
     writeln!(stdout, "Tools:").code(Failure::Operation)?;
     for tool in tools {
@@ -211,12 +308,12 @@ async fn show(target: &Target) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn help_for_tool(target: &Target, name: &str) -> CliResult<ExitCode> {
+async fn help_for_tool(target: &mut Target, name: &str) -> CliResult<ExitCode> {
     let client = connect(target).await?;
     let tools = client.list_tools().await;
     client.close().await;
     let tool = tools
-        .code(Failure::Connection)?
+        .map_err(|error| network_failure(&target.name, error))?
         .into_iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| (Failure::Usage, anyhow!("unknown tool {name:?}")))?;
@@ -233,11 +330,16 @@ async fn help_for_tool(target: &Target, name: &str) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn call(target: &Target, tool: String, args: JsonObject, json: bool) -> CliResult<ExitCode> {
+async fn call(
+    target: &mut Target,
+    tool: String,
+    args: JsonObject,
+    json: bool,
+) -> CliResult<ExitCode> {
     let client = connect(target).await?;
     let result = client.call_tool(tool, args).await;
     client.close().await;
-    let result = result.code(Failure::Connection)?;
+    let result = result.map_err(|error| network_failure(&target.name, error))?;
     write_result(&result, json).code(Failure::Operation)?;
     Ok(if result.is_error == Some(true) {
         ExitCode::FAILURE
@@ -286,4 +388,140 @@ fn write_result(result: &CallToolResult, json: bool) -> io::Result<()> {
         writeln!(stdout)?;
     }
     stdout.flush()
+}
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Runs the browser login. The authorization server redirects the browser to
+/// a loopback port; on a host without a browser, the user can paste the
+/// address the browser ended up on instead. Whichever arrives first wins.
+async fn login(target: &Target) -> CliResult<ExitCode> {
+    let tokens = tokens(target)?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("could not listen for the login redirect")
+        .code(Failure::Operation)?;
+    let port = listener.local_addr().code(Failure::Operation)?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let login = Login::start(&target.endpoint, tokens, &redirect_uri)
+        .await
+        .with_context(|| format!("could not start the login to {}", target.connector.url))
+        .code(Failure::Connection)?;
+
+    eprintln!(
+        "Open this URL to log in to {}:\n\n  {}\n\nWaiting for the browser. Without one on this host, open the URL elsewhere and paste the address it ends up on here.",
+        target.name,
+        login.url()
+    );
+    open_browser(login.url());
+    let redirect = timeout(LOGIN_TIMEOUT, async {
+        tokio::select! {
+            redirect = wait_for_redirect(&listener, port) => redirect,
+            redirect = read_pasted_redirect() => Ok(redirect),
+        }
+    })
+    .await
+    .map_err(|_| {
+        (
+            Failure::Login,
+            anyhow!(
+                "the login did not finish within {} minutes\n  run: mfleet connector login {}",
+                LOGIN_TIMEOUT.as_secs() / 60,
+                target.name
+            ),
+        )
+    })?
+    .code(Failure::Operation)?;
+    login.finish(&redirect).await.code(Failure::Login)?;
+    println!("Logged in to {}.", target.name);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Answers requests on the loopback port until one is the OAuth redirect,
+/// and returns its full URL.
+async fn wait_for_redirect(listener: &TcpListener, port: u16) -> Result<String> {
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .context("could not accept the login redirect")?;
+        // A browser may open a connection and send nothing on it.
+        let Ok(Ok(head)) = timeout(Duration::from_secs(5), read_request_head(&mut stream)).await
+        else {
+            continue;
+        };
+        let path = head
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("GET "))
+            .and_then(|rest| rest.split(' ').next())
+            .filter(|path| path.starts_with("/callback?"));
+        let (status, body) = match path {
+            Some(_) => ("200 OK", "Login received. You can close this tab."),
+            None => ("404 Not Found", "Not found."),
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        if let Some(path) = path {
+            return Ok(format!("http://127.0.0.1:{port}{path}"));
+        }
+    }
+}
+
+async fn read_request_head(stream: &mut tokio::net::TcpStream) -> io::Result<String> {
+    let mut head = vec![0; 8192];
+    let mut len = 0;
+    while len < head.len() && !head[..len].windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = stream.read(&mut head[len..]).await?;
+        if read == 0 {
+            break;
+        }
+        len += read;
+    }
+    Ok(String::from_utf8_lossy(&head[..len]).into_owned())
+}
+
+/// Returns the first line on stdin that is a redirect URL. Without one it
+/// never returns, so the loopback redirect can still win.
+async fn read_pasted_redirect() -> String {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let is_redirect = url::Url::parse(line).is_ok_and(|url| {
+            url.query_pairs()
+                .any(|(key, _)| key == "code" || key == "error")
+        });
+        if is_redirect {
+            return line.to_owned();
+        }
+        eprintln!(
+            "That is not the redirect address. Paste the full URL from the browser's address bar."
+        );
+    }
+    std::future::pending().await
+}
+
+/// Opens the URL with `$BROWSER`, else the desktop's opener. Failing is fine:
+/// the URL is printed too.
+fn open_browser(url: &str) {
+    let program = std::env::var_os("BROWSER").unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        }
+        .into()
+    });
+    let _ = process::Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }

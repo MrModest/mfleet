@@ -14,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::time::timeout;
 
-use crate::Endpoint;
+use crate::{Endpoint, oauth::LoginRequired};
 
 pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 
@@ -27,6 +27,7 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct McpClient {
     service: RunningService<RoleClient, ()>,
     redactor: Redactor,
+    oauth: bool,
 }
 
 impl McpClient {
@@ -34,6 +35,7 @@ impl McpClient {
     /// caller adds the URL from the connector file.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
         let redactor = Redactor::new(&endpoint.secrets);
+        let oauth = endpoint.oauth.is_some();
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.as_str())
             .custom_headers(endpoint.headers.clone());
         let transport = StreamableHttpClientTransport::from_config(config);
@@ -47,11 +49,15 @@ impl McpClient {
                     ClientInitializeError::TransportError { error, .. } => rejected_status(error),
                     _ => None,
                 };
-                let error = with_credentials_hint(status, error.into());
+                let error = with_credentials_hint(status, oauth, error.into());
                 return Err(redactor.error(error));
             }
         };
-        Ok(Self { service, redactor })
+        Ok(Self {
+            service,
+            redactor,
+            oauth,
+        })
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
@@ -92,14 +98,16 @@ impl McpClient {
             ServiceError::TransportSend(error) => rejected_status(error),
             _ => None,
         };
-        let error = with_credentials_hint(status, error.into());
+        let error = with_credentials_hint(status, self.oauth, error.into());
         self.redactor.error(error.context(context))
     }
 }
 
 /// Replaces a transport error for HTTP 401 or 403 with a hint about the token.
-fn with_credentials_hint(status: Option<u16>, error: anyhow::Error) -> anyhow::Error {
+/// For an OAuth connector a 401 means the user has to log in again.
+fn with_credentials_hint(status: Option<u16>, oauth: bool, error: anyhow::Error) -> anyhow::Error {
     match status {
+        Some(401) if oauth => LoginRequired.into(),
         // The transport error only repeats the status with rmcp type names.
         Some(status) => anyhow!(
             "the server rejected the credentials (HTTP {status}); \
@@ -134,13 +142,13 @@ fn rejected_status(error: &DynamicTransportError) -> Option<u16> {
 
 /// Replaces secret values in errors and server replies. A server can echo a
 /// token back, and reqwest quotes the full URL in its errors.
-struct Redactor {
+pub(crate) struct Redactor {
     /// Longest first, so a value that contains another is replaced whole.
     secrets: Vec<String>,
 }
 
 impl Redactor {
-    fn new(secrets: &[String]) -> Self {
+    pub(crate) fn new(secrets: &[String]) -> Self {
         let mut secrets: Vec<String> = secrets
             .iter()
             .filter(|secret| !secret.is_empty())
@@ -164,7 +172,7 @@ impl Redactor {
         }))
     }
 
-    fn error(&self, error: anyhow::Error) -> anyhow::Error {
+    pub(crate) fn error(&self, error: anyhow::Error) -> anyhow::Error {
         match self.text(&format!("{error:#}")) {
             Some(text) => anyhow!(text),
             None => error,
@@ -237,6 +245,16 @@ mod tests {
         assert_eq!(redactor().text("nothing here"), None);
         // An empty secret would match everywhere; it is ignored.
         assert_eq!(redactor().text(""), None);
+    }
+
+    #[test]
+    fn oauth_connectors_turn_401_into_login_required() {
+        let error = with_credentials_hint(Some(401), true, anyhow!("x"));
+        assert!(error.downcast_ref::<LoginRequired>().is_some());
+        for (status, oauth) in [(Some(401), false), (Some(403), true), (None, true)] {
+            let error = with_credentials_hint(status, oauth, anyhow!("x"));
+            assert!(error.downcast_ref::<LoginRequired>().is_none());
+        }
     }
 
     #[test]
