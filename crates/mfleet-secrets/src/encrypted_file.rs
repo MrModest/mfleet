@@ -403,6 +403,15 @@ mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        other.try_lock().unwrap();
+        // A child forked by another test may share the lock until it execs,
+        // so give it a moment instead of expecting the lock at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while other.try_lock().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock was not released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
