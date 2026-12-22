@@ -1,5 +1,10 @@
 //! A sops-encrypted file that mfleet itself writes, such as the OAuth token
 //! store. Plaintext only ever passes through pipes to and from sops.
+//!
+//! The whole value is stored as one JSON string under the fixed key `data`,
+//! and sops runs without any `.sops.yaml`. sops decides per key what to
+//! encrypt, so this keeps key names such as `x_unencrypted`, and rules in a
+//! config file above the state directory, from leaving values in plaintext.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -58,10 +63,21 @@ impl EncryptedFile {
 
     /// Decrypts the file, returning None when it does not exist.
     pub fn read(&self) -> Result<Option<Value>> {
-        if !self.path.exists() {
+        let exists = self
+            .path
+            .try_exists()
+            .with_context(|| format!("could not check {}", self.path.display()))?;
+        if !exists {
             return Ok(None);
         }
-        decrypt(&self.program, &self.path).map(Some)
+        let data = decrypt(&self.program, &self.path)?;
+        let data = data[DATA_KEY]
+            .as_str()
+            .with_context(|| format!("{} has no {DATA_KEY} string", self.path.display()))?;
+        // The error from serde_json names a position, never the decrypted text.
+        serde_json::from_str(data)
+            .map(Some)
+            .with_context(|| format!("{} holds invalid JSON", self.path.display()))
     }
 
     /// Encrypts `value` for the age recipients and replaces the file.
@@ -70,7 +86,9 @@ impl EncryptedFile {
     /// 0600), which is then renamed over it so readers never see a partial file.
     pub fn write(&self, value: &Value, recipients: &[String]) -> Result<()> {
         let dir = create_parent(&self.path)?;
-        let encrypted = encrypt(&self.program, value, recipients, &self.path)?;
+        let payload = serde_json::json!({ DATA_KEY: value.to_string() });
+        let encrypted = encrypt(&self.program, &payload, recipients, &self.path)?;
+        check_encrypted(&encrypted, &self.path)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)
             .with_context(|| format!("could not create a file in {}", dir.display()))?;
         temp.write_all(&encrypted)
@@ -80,6 +98,28 @@ impl EncryptedFile {
             .with_context(|| format!("could not replace {}", self.path.display()))?;
         Ok(())
     }
+}
+
+const DATA_KEY: &str = "data";
+
+/// Refuses sops output whose `data` value is not encrypted, so a sops that
+/// left it in plaintext can never get it written to disk.
+fn check_encrypted(output: &[u8], path: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Output {
+        data: String,
+    }
+    let encrypted = std::str::from_utf8(output)
+        .ok()
+        .and_then(|text| serde_saphyr::from_str::<Output>(text).ok())
+        .is_some_and(|output| output.data.starts_with("ENC[AES256_GCM,"));
+    if !encrypted {
+        bail!(
+            "sops did not encrypt the data for {}; nothing was written",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Creates the parent directory, private to the user, and returns it.
@@ -97,7 +137,10 @@ fn create_parent(path: &Path) -> Result<&Path> {
 
 fn encrypt(program: &OsStr, value: &Value, recipients: &[String], path: &Path) -> Result<Vec<u8>> {
     let mut child = match Command::new(program)
-        .args(["encrypt", "--input-type", "json", "--output-type", "yaml"])
+        // No .sops.yaml may change which values get encrypted.
+        .args(["--config", "/dev/null", "encrypt"])
+        .args(["--encrypted-regex", "^data$"])
+        .args(["--input-type", "json", "--output-type", "yaml"])
         .arg("--age")
         .arg(recipients.join(","))
         // sops needs a file name when reading stdin; it only names the output.
@@ -122,7 +165,7 @@ fn encrypt(program: &OsStr, value: &Value, recipients: &[String], path: &Path) -
     let written = serde_json::to_writer(&mut stdin, value);
     drop(stdin);
     let output = child.wait_with_output().context("could not run sops")?;
-    written.context("could not pass the data to sops")?;
+    // A sops that failed early closes stdin, so its own error comes first.
     if !output.status.success() {
         bail!(
             "sops could not encrypt {}:\n{}",
@@ -130,6 +173,7 @@ fn encrypt(program: &OsStr, value: &Value, recipients: &[String], path: &Path) -
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
+    written.context("could not pass the data to sops")?;
     Ok(output.stdout)
 }
 
@@ -234,7 +278,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let file = EncryptedFile {
-            program: fake_sops(dir.path(), "encrypted").into(),
+            program: fake_sops(dir.path(), ENCRYPTED).into(),
             ..EncryptedFile::new(state.join("tokens.sops.yml"))
         };
         file.write(
@@ -243,7 +287,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(fs::read_to_string(file.path()).unwrap(), "encrypted");
+        assert_eq!(fs::read_to_string(file.path()).unwrap(), ENCRYPTED);
         let mode = fs::metadata(file.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let mode = fs::metadata(&state).unwrap().permissions().mode();
@@ -251,11 +295,62 @@ mod tests {
         // Plaintext reached sops on stdin and nowhere else.
         assert_eq!(
             fs::read_to_string(dir.path().join("stdin")).unwrap(),
-            r#"{"token":"hunter2"}"#
+            r#"{"data":"{\"token\":\"hunter2\"}"}"#
         );
         let args = fs::read_to_string(dir.path().join("args")).unwrap();
         assert!(args.contains("--age age1a,age1b"), "{args}");
+        assert!(args.starts_with("--config /dev/null encrypt "), "{args}");
         assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+    }
+
+    const ENCRYPTED: &str = "data: ENC[AES256_GCM,data:x,type:str]\nsops: {}\n";
+
+    #[test]
+    fn plaintext_output_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.sops.yml");
+        for output in ["data: hunter2\n", "other: ENC[AES256_GCM,x]\n", ""] {
+            let file = EncryptedFile {
+                program: fake_sops(dir.path(), output).into(),
+                ..EncryptedFile::new(path.clone())
+            };
+            let error = file.write(&json!({}), &["age1a".into()]).unwrap_err();
+            assert!(error.to_string().contains("did not encrypt"), "{error}");
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn read_unwraps_the_data_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.sops.yml");
+        fs::write(&path, "x").unwrap();
+        for (output, expected) in [
+            (r#"{"data": "{\"a\": 1}"}"#, Ok(json!({"a": 1}))),
+            (r#"{"data": 1}"#, Err("has no data string")),
+            (r#"{"data": "nope"}"#, Err("holds invalid JSON")),
+        ] {
+            let file = EncryptedFile {
+                program: fake_sops(dir.path(), output).into(),
+                ..EncryptedFile::new(path.clone())
+            };
+            match (file.read(), expected) {
+                (Ok(value), Ok(expected)) => assert_eq!(value, Some(expected)),
+                (Err(error), Err(expected)) => {
+                    assert!(error.to_string().contains(expected), "{error}")
+                }
+                (result, _) => panic!("{output}: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_path_is_an_error_not_absence() {
+        // A file used as a directory makes the metadata lookup fail.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        let file = EncryptedFile::new(dir.path().join("file/tokens.sops.yml"));
+        assert!(file.read().is_err());
     }
 
     #[test]
