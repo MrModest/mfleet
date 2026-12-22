@@ -17,6 +17,10 @@ mfleet
 ├── connector
 │   ├── list                              configured connectors
 │   ├── show <name>                       config, where it came from, login state, reachability, tools
+│   ├── search <query>                    find tools across connectors
+│   │   ├── --limit <N>                   maximum results (default 10)
+│   │   ├── --refresh                     refetch every tool list
+│   │   └── --json                        results and connector problems
 │   ├── call <name> <tool>
 │   │   ├── --help                        description + input schema
 │   │   ├── '<json>'                      inline payload
@@ -116,7 +120,23 @@ The file holds, for every OAuth connector, the URL the login was granted for, th
 
 Access tokens, refresh tokens, and a client secret are redacted from output like any other secret.
 
+## Search connector tools
+
+Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other matches give more weight to rarer words, words in names, and complete words. Prefixes of at least three characters can match, so `issue` also finds `list_issues`. Search ignores common words such as `a` and `the` when scoring. Each result shows the connector, tool name, and the first sentence of the description, cut to 120 characters with `…` if longer; `--json` has the first line of the description uncut. `connector show` and `connector call <name> <tool> --help` print the whole description. `--limit N` defaults to 10 and limits matches only.
+
+Tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. A change to the resolved URL or configured headers invalidates the entry. An OAuth access token is not part of the key, so a token refresh does not invalidate it. The cache stores redacted tool names and descriptions and an endpoint fingerprint, never a token. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools, for OAuth connectors too.
+
+A connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message.
+
+If a refresh fails, search lists the problem after the matches on stdout. It reports the age of any cached list it used and explicitly says when a connector had no tools it could search. With `--json`, stdout is an object containing `results` and `problems` arrays. Each result has `connector`, `tool`, and `description`. Each problem has `kind`, `connector` (null for a directory-wide problem), `reason`, `fix`, `tools_searched`, and `cached_age_seconds` (null when no cached list was used). `kind` is `login_required`, `unreachable`, `config`, or `cache`.
+
+Search never starts a login and never prints a token. A connector with `auth: oauth` that needs a login is a `login_required` problem: the connector has no stored tokens, the authorization server rejected its refresh token, the server answered 401, or the `url` changed since the login. Its `fix` is `mfleet connector login <name>`, which the text format prints as `Run: mfleet connector login <name>`. Only the user can complete a login, so an agent that needs this connector asks the user to run it. Search reads the login state from the token file before it trusts a cached list, so a connector that needs a login is reported even when its list is fresh. If a cached list exists, search still searches it, and the problem says `Used cached tools (N seconds old). Login is required.`, or `Used stale cached tools` when the list is over a day old. A token refresh that fails for another reason, such as an overloaded authorization server, is an `unreachable` problem, not a login problem, because a later search may succeed.
+
+Search exits 0 if at least one tool list was searched, even if it was empty, no tools matched, or some connectors failed. If no list could be searched, it exits 5 if any connector needs a login, else 4 if any connector was unreachable or failed during discovery, and 3 for configuration problems or an empty connector directory. When some lists were searched, a login problem does not change the exit code, so read the problems on stdout. A query with no words or numbers exits 2.
+
 ## Output
+
+**Never silently hide a broken connector.** Connector output makes every failure visible in the result itself, with the connector, the reason, and the fix command when one exists. If a connector was skipped or its cached data was used, say so explicitly. This lets the agent judge whether the task needs that connector and, if it does, ask the user to fix it instead of working around it. The output informs; it does not tell the agent to stop. Text output puts one neutral line under the problems heading, and each fix is a plain `Run:` or `Check:` line. In `--json`, `fix` holds the command text alone.
 
 Commands print human-readable output by default. `--json` prints machine-readable output where a command supports it.
 
@@ -129,4 +149,4 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 2 | Usage error: bad arguments or an invalid payload |
 | 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), or a secret that cannot be read. The last covers a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
 | 4 | Connector unreachable, an MCP protocol failure, or an OAuth token refresh that failed for a reason other than a rejected refresh token. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
-| 5 | Authorization required: an OAuth connector has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. The message says to run `mfleet connector login <name>` |
+| 5 | Authorization required: an OAuth connector has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. The message says to run `mfleet connector login <name>`. `connector search` exits 5 only when no tool list could be searched and a connector needs a login; the problem on stdout gives the same command |

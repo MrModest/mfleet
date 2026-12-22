@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{
@@ -36,9 +37,13 @@ use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpSocket},
     process::Command,
+    sync::Barrier,
+    time::timeout,
 };
 
 const PAYLOAD: &str = r#"{"message":"  hello\nworld  "}"#;
+const BRIEF: &str = "Short summary. A lot more detail follows in later sentences.";
+const ESSAY: &str = "Writes a very long single sentence of documentation without any full stop until much later, which is more than one result row should carry. Second sentence.";
 const MESSAGE: &str = "  hello\nworld  ";
 
 fn write_connector(config: &Path, name: &str, yaml: &str) {
@@ -51,6 +56,7 @@ fn connector_command(config: &TempDir, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mfleet"));
     command
         .env("MFLEET_CONFIG_DIR", config.path())
+        .env("MFLEET_CACHE_DIR", config.path().join("cache"))
         .env("NO_PROXY", "127.0.0.1")
         .env("SOPS_AGE_KEY_FILE", config.path().join("age.key"))
         .env_remove("SOPS_AGE_KEY")
@@ -85,7 +91,7 @@ async fn run(config: &TempDir, args: &[&str], input: Option<&str>, code: i32) ->
     output
 }
 
-struct TestServer;
+struct TestServer(String);
 
 impl ServerHandler for TestServer {
     fn get_info(&self) -> ServerConfig {
@@ -110,7 +116,9 @@ impl ServerHandler for TestServer {
                 schema.clone(),
             ),
             // A server may quote a credential back; mfleet must redact it.
-            Tool::new("leak", format!("Knows {TOKEN}"), schema),
+            Tool::new("leak", format!("Knows {}", self.0), schema.clone()),
+            Tool::new("brief", BRIEF, schema.clone()),
+            Tool::new("essay", ESSAY, schema),
         ]))
     }
 
@@ -154,16 +162,28 @@ impl ServerHandler for TestServer {
     }
 }
 
-async fn serve() -> TempDir {
+fn fixture_app() -> Router {
+    fixture_app_echoing(TOKEN.into())
+}
+
+fn fixture_app_echoing(credentials: String) -> Router {
     let service = StreamableHttpService::new(
-        || Ok(TestServer),
+        move || Ok(TestServer(credentials.clone())),
         LocalSessionManager::default().into(),
         Default::default(),
     );
-    serve_app(Router::new().nest_service("/mcp", service)).await
+    Router::new().nest_service("/mcp", service)
+}
+
+async fn serve() -> TempDir {
+    serve_app(fixture_app()).await
 }
 
 async fn serve_app(app: Router) -> TempDir {
+    spawn_app(app).await.0
+}
+
+async fn spawn_app(app: Router) -> (TempDir, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = tempfile::tempdir().unwrap();
     write_connector(
@@ -174,8 +194,8 @@ async fn serve_app(app: Router) -> TempDir {
             listener.local_addr().unwrap()
         ),
     );
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    config
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (config, server)
 }
 
 #[tokio::test]
@@ -572,7 +592,7 @@ const TOKEN: &str = "test-token-3f9a";
 /// WWW-Authenticate challenge.
 async fn serve_with_auth() -> TempDir {
     let service = StreamableHttpService::new(
-        || Ok(TestServer),
+        || Ok(TestServer(TOKEN.into())),
         LocalSessionManager::default().into(),
         Default::default(),
     );
@@ -931,4 +951,377 @@ async fn run_without_sops(config: &TempDir, args: &[&str], code: i32) -> Output 
         .unwrap();
     assert_eq!(output.status.code(), Some(code), "{args:?}\n{output:?}");
     output
+}
+
+fn tool_cache_path(config: &TempDir) -> std::path::PathBuf {
+    config.path().join("cache/connector-tools-v1/test.json")
+}
+
+#[tokio::test]
+async fn search_lists_matches_across_connectors_and_limits_results() {
+    let config = serve().await;
+    let second = serve().await;
+    let yaml = fs::read_to_string(second.path().join("connectors/test.yml")).unwrap();
+    write_connector(config.path(), "other", &yaml);
+
+    let output = run(&config, &["search", "ECHO"], None, 0).await;
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "other  echo  Echo a message.",
+            "test   echo  Echo a message."
+        ]
+    );
+
+    let output = run(
+        &config,
+        &["search", "second line", "--limit", "1", "--json"],
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "results": [{"connector": "other", "tool": "echo", "description": "Echo a message."}],
+            "problems": []
+        })
+    );
+}
+
+#[tokio::test]
+async fn search_text_shortens_descriptions_but_json_keeps_them() {
+    let config = serve().await;
+    let output = run(&config, &["search", "brief essay"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0], "test  brief  Short summary.");
+    let (head, description) = rows[1].split_once("  Writes").unwrap();
+    assert_eq!(head, "test  essay");
+    let description = format!("Writes{description}");
+    assert_eq!(description.chars().count(), 120, "{description}");
+    assert!(
+        description.starts_with("Writes a very long single sentence") && description.ends_with('…'),
+        "{description}"
+    );
+
+    let output = run(&config, &["search", "brief essay", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let descriptions: Vec<_> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(descriptions, [BRIEF, ESSAY]);
+
+    // The full text stays one command away.
+    let output = run(&config, &["call", "test", "brief", "--help"], None, 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains(BRIEF));
+}
+
+#[tokio::test]
+async fn unreachable_connectors_read_without_rmcp_internals() {
+    let config = serve().await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    write_connector(
+        config.path(),
+        "offline",
+        &format!("type: mcp\nurl: http://{address}/mcp?token=literal-query-secret\n"),
+    );
+    let expected = format!(
+        "could not connect to http://{address}/mcp: error sending request (connection refused)"
+    );
+
+    let output = run(&config, &["show", "offline"], None, 4).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.trim_end(), format!("error: {expected}"));
+    let output = run(&config, &["call", "offline", "echo", PAYLOAD], None, 4).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&expected));
+    let output = run(&config, &["search", "echo", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["problems"][0]["reason"], expected);
+    assert_eq!(report["problems"][0]["kind"], "unreachable");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("literal-query-secret"));
+}
+
+#[tokio::test]
+async fn search_discovers_two_connectors_concurrently() {
+    let both_started = Arc::new(Barrier::new(2));
+    let app = fixture_app().layer(middleware::from_fn(move |request: Request, next: Next| {
+        let both_started = Arc::clone(&both_started);
+        async move {
+            // Hold each initialize request until the other connector starts.
+            if request.method() == Method::POST && !request.headers().contains_key("mcp-session-id")
+            {
+                both_started.wait().await;
+            }
+            next.run(request).await
+        }
+    }));
+    let config = serve_app(app).await;
+    let yaml = fs::read_to_string(config.path().join("connectors/test.yml")).unwrap();
+    write_connector(config.path(), "other", &yaml);
+
+    let output = timeout(
+        Duration::from_secs(10),
+        run(&config, &["search", "echo"], None, 0),
+    )
+    .await
+    .expect("both connectors should initialize concurrently");
+    assert_eq!(
+        output.stdout,
+        b"other  echo  Echo a message.\ntest   echo  Echo a message.\n"
+    );
+}
+
+#[tokio::test]
+async fn search_refresh_forces_a_request_even_with_a_fresh_cache() {
+    let (config, server) = spawn_app(fixture_app()).await;
+    run(&config, &["show", "test"], None, 0).await;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let output = run(&config, &["search", "echo"], None, 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Echo a message."));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Connector problems"));
+
+    let output = run(&config, &["search", "echo", "--refresh"], None, 0).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("Echo a message.\n\nConnector problems\n"),
+        "{text}"
+    );
+    assert!(text.contains("Used cached tools"), "{text}");
+    assert!(
+        text.contains("Connector problems\nThese connectors could not be searched. If your task needs one, ask the user to fix it.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    Check: mfleet connector show test\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Stop"), "{text}");
+}
+
+#[tokio::test]
+async fn search_reports_stale_cache_when_the_server_is_down() {
+    let (config, server) = spawn_app(fixture_app()).await;
+    run(&config, &["call", "test", "echo", "--help"], None, 0).await;
+    let file = tool_cache_path(&config);
+    let mut entry: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    entry["fetched_at"] = json!(1);
+    fs::write(file, serde_json::to_vec(&entry).unwrap()).unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let output = run(&config, &["search", "echo"], None, 0).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("Echo a message.\n\nConnector problems\n"),
+        "{text}"
+    );
+    assert!(text.contains("Used stale cached tools"), "{text}");
+    assert!(text.contains("seconds old"), "{text}");
+
+    let output = run(&config, &["search", "echo", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let problem = &report["problems"][0];
+    assert_eq!(problem["connector"], "test");
+    assert_eq!(problem["kind"], "unreachable");
+    assert_eq!(problem["tools_searched"], true);
+    assert!(problem["cached_age_seconds"].as_u64().unwrap() >= 86_400);
+}
+
+#[tokio::test]
+async fn search_reports_down_and_invalid_connectors_with_live_results() {
+    let config = serve().await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    write_connector(
+        config.path(),
+        "offline",
+        &format!(
+            "type: mcp\nurl: http://{}/mcp\n",
+            socket.local_addr().unwrap()
+        ),
+    );
+    write_connector(
+        config.path(),
+        "bad",
+        &format!(
+            "type: mcp\nurl: http://localhost/mcp\nheaders:\n  Authorization: Bearer {TOKEN}\nextra: true\n"
+        ),
+    );
+    let output = run(&config, &["search", "echo"], None, 0).await;
+    assert_no_token(&output);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("Echo a message.\n\nConnector problems\n"),
+        "{text}"
+    );
+    assert!(text.contains("bad: invalid connector file"), "{text}");
+    assert!(text.contains("unknown field"), "{text}");
+    assert!(text.contains("extra"), "{text}");
+    assert!(text.contains("offline: could not connect"), "{text}");
+    assert_eq!(text.matches("Tools could not be searched.").count(), 2);
+
+    fs::remove_file(config.path().join("connectors/test.yml")).unwrap();
+    let output = run(&config, &["search", "echo", "--json"], None, 4).await;
+    assert_no_token(&output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"], json!([]));
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2);
+    for (problem, name) in problems.iter().zip(["bad", "offline"]) {
+        assert_eq!(problem["connector"], name);
+        assert!(problem["reason"].is_string());
+        assert_eq!(problem["tools_searched"], false);
+        assert_eq!(problem["cached_age_seconds"], Value::Null);
+        let fix = problem["fix"].as_str().unwrap();
+        assert_eq!(fix, format!("mfleet connector show {name}"));
+    }
+}
+
+#[tokio::test]
+async fn search_reports_rejected_credentials_on_stdout() {
+    for (token, status) in [("wrong-token", 401), ("forbidden", 403)] {
+        let config = serve_with_auth().await;
+        add_to_connector(
+            &config,
+            &format!("headers:\n  Authorization: Bearer {token}\n"),
+        );
+        let output = run(&config, &["search", "echo", "--json"], None, 4).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains(token), "{stdout}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["results"], json!([]));
+        let problem = &report["problems"][0];
+        assert_eq!(problem["connector"], "test");
+        assert_eq!(problem["tools_searched"], false);
+        let reason = problem["reason"].as_str().unwrap();
+        assert!(reason.contains(&format!("HTTP {status}")), "{reason}");
+        assert!(reason.contains("token may be wrong or expired"), "{reason}");
+        let fix = problem["fix"].as_str().unwrap();
+        assert_eq!(fix, "mfleet connector show test");
+    }
+}
+
+#[tokio::test]
+async fn search_reports_when_no_tools_match() {
+    let config = serve().await;
+    let output = run(&config, &["search", "nonexistent tool"], None, 0).await;
+    assert_eq!(output.stdout, b"No tools matched \"nonexistent tool\".\n");
+}
+
+#[tokio::test]
+async fn search_redacts_credentials_in_results_and_cache() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, SECRET_HEADER);
+    if !write_secrets(&config, &format!("test:\n  token: {TOKEN}\n")) {
+        return;
+    }
+    let output = run(&config, &["search", "leak", "--json"], None, 0).await;
+    assert_no_token(&output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"][0]["description"], "Knows [redacted]");
+    let cached = fs::read_to_string(tool_cache_path(&config)).unwrap();
+    assert!(cached.contains("Knows [redacted]"));
+    assert!(!cached.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn search_redacts_a_literal_bearer_token() {
+    let config = serve_with_auth().await;
+    add_to_connector(
+        &config,
+        &format!(
+            "headers:
+  Authorization: Bearer {TOKEN}
+"
+        ),
+    );
+    let output = run(&config, &["search", "leak"], None, 0).await;
+    assert_no_token(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Knows [redacted]"));
+    assert!(
+        !fs::read_to_string(tool_cache_path(&config))
+            .unwrap()
+            .contains(TOKEN)
+    );
+}
+
+#[tokio::test]
+async fn search_redacts_literal_query_credentials_in_replies_errors_and_cache() {
+    let credentials = [
+        ("token", "alpha%2Fsecret", "alpha/secret"),
+        ("access_token", "bravo+secret", "bravo secret"),
+        ("api_key", "charlie%3Dsecret", "charlie=secret"),
+        ("apikey", "delta%2Bsecret", "delta+secret"),
+    ];
+    let query = credentials
+        .iter()
+        .map(|(key, raw, _)| format!("{key}={raw}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let echoed = credentials
+        .iter()
+        .flat_map(|(_, raw, decoded)| [*raw, *decoded])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let assert_redacted = |text: &[u8]| {
+        let text = std::str::from_utf8(text).unwrap();
+        for (_, raw, decoded) in credentials {
+            assert!(!text.contains(raw), "encoded credential leaked");
+            assert!(!text.contains(decoded), "decoded credential leaked");
+        }
+    };
+
+    let (config, server) = spawn_app(fixture_app_echoing(echoed)).await;
+    let yaml = fs::read_to_string(config.path().join("connectors/test.yml")).unwrap();
+    write_connector(
+        config.path(),
+        "test",
+        &format!("{}?{query}\n", yaml.trim_end()),
+    );
+
+    let output = run(&config, &["search", "leak", "--json"], None, 0).await;
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let redacted_description = format!("Knows{}", " [redacted]".repeat(8));
+    assert_eq!(report["results"][0]["description"], redacted_description);
+    let cached = fs::read(tool_cache_path(&config)).unwrap();
+    assert_redacted(&cached);
+    assert!(
+        std::str::from_utf8(&cached)
+            .unwrap()
+            .contains(&redacted_description)
+    );
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    let output = run(&config, &["search", "leak", "--refresh", "--json"], None, 0).await;
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["problems"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not connect")
+    );
+
+    let output = run(&config, &["call", "test", "echo", PAYLOAD], None, 4).await;
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    assert!(
+        std::str::from_utf8(&output.stderr)
+            .unwrap()
+            .contains("could not connect")
+    );
 }

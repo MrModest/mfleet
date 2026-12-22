@@ -10,6 +10,16 @@ pub fn config_dir() -> Option<PathBuf> {
     )
 }
 
+/// Returns the local, disposable cache directory.
+pub fn cache_dir() -> Option<PathBuf> {
+    resolve(
+        env::var_os("MFLEET_CACHE_DIR"),
+        env::var_os("XDG_CACHE_HOME"),
+        env::home_dir,
+        ".cache",
+    )
+}
+
 /// Returns the directory for state that stays on this host, such as OAuth
 /// tokens, if a base directory is available. Unlike the config directory it
 /// is never meant to be synced across hosts.
@@ -83,6 +93,14 @@ mod tests {
         assert_eq!(
             resolve(None, None, || Some("home".into()), ".local/state"),
             Some(PathBuf::from("home/.local/state/mfleet"))
+        );
+    }
+
+    #[test]
+    fn cache_falls_back_to_home() {
+        assert_eq!(
+            resolve(None, None, || Some("home".into()), ".cache"),
+            Some(PathBuf::from("home/.cache/mfleet"))
         );
     }
 

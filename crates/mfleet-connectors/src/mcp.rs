@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, time::Duration};
+use std::{cmp::Reverse, error::Error as _, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::{
@@ -13,6 +13,7 @@ use rmcp::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::time::timeout;
+use url::Url;
 
 use crate::{Endpoint, oauth::LoginRequired};
 
@@ -31,26 +32,35 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    /// Connects to the endpoint. Errors do not name the URL as written; the
-    /// caller adds the URL from the connector file.
+    /// Connects to the endpoint. Errors read `could not connect to <URL>: <cause>`,
+    /// where the URL has no credentials, query or fragment.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
         let redactor = Redactor::new(&endpoint.secrets);
         let oauth = endpoint.oauth.is_some();
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.as_str())
             .custom_headers(endpoint.headers.clone());
         let transport = StreamableHttpClientTransport::from_config(config);
+        // The context is redacted on its own: redacting the whole chain would
+        // turn it into plain text and lose a LoginRequired inside it.
+        let place = redactor.redact(display_url(&endpoint.url));
+        let failed = |error: anyhow::Error| {
+            redactor
+                .error(error)
+                .context(format!("could not connect to {place}"))
+        };
         let service = match timeout(DISCOVERY_TIMEOUT, ().serve(transport))
             .await
-            .context("timed out")?
+            .map_err(|_| failed(anyhow!("timed out")))?
         {
             Ok(service) => service,
             Err(error) => {
-                let status = match &error {
-                    ClientInitializeError::TransportError { error, .. } => rejected_status(error),
-                    _ => None,
+                let (status, cause) = match error {
+                    ClientInitializeError::TransportError { error, .. } => {
+                        (rejected_status(&error), anyhow!(transport_cause(&error)))
+                    }
+                    error => (None, error.into()),
                 };
-                let error = with_credentials_hint(status, oauth, error.into());
-                return Err(redactor.error(error));
+                return Err(failed(with_credentials_hint(status, oauth, cause)));
             }
         };
         Ok(Self {
@@ -101,6 +111,51 @@ impl McpClient {
         let error = with_credentials_hint(status, self.oauth, error.into());
         self.redactor.error(error.context(context))
     }
+}
+
+/// The URL without userinfo, query and fragment, which may hold credentials.
+fn display_url(url: &Url) -> String {
+    let mut url = url.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+/// A transport error without rmcp's type names. For a failed request it is
+/// the request's summary plus the deepest cause, such as
+/// `error sending request (connection refused)`.
+fn transport_cause(error: &DynamicTransportError) -> String {
+    let Some(StreamableHttpError::Client(request)) = error
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+    else {
+        return error.error.to_string();
+    };
+    // reqwest quotes the URL, which the caller already names.
+    let text = request.to_string();
+    let summary = text.split(" for url").next().unwrap_or(&text);
+    let mut deepest = None;
+    let mut source = request.source();
+    while let Some(error) = source {
+        deepest = Some(error);
+        source = error.source();
+    }
+    let Some(cause) = deepest else {
+        return summary.to_owned();
+    };
+    let cause = cause.to_string();
+    // Drop the errno that io errors append, and lowercase a sentence start.
+    let cause = cause.split(" (os error").next().unwrap_or(&cause);
+    let mut chars = cause.chars();
+    let cause = match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+            first.to_lowercase().chain([second]).chain(chars).collect()
+        }
+        _ => cause.to_owned(),
+    };
+    format!("{summary} ({cause})")
 }
 
 /// Replaces a transport error for HTTP 401 or 403 with a hint about the token.
@@ -170,6 +225,10 @@ impl Redactor {
         Some(self.secrets.iter().fold(text.to_owned(), |text, secret| {
             text.replace(secret.as_str(), "[redacted]")
         }))
+    }
+
+    fn redact(&self, text: String) -> String {
+        self.text(&text).unwrap_or(text)
     }
 
     pub(crate) fn error(&self, error: anyhow::Error) -> anyhow::Error {

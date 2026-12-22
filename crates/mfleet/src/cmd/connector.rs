@@ -1,9 +1,11 @@
+mod search;
+
 use std::{
     future::Future,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{self, ExitCode, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -12,7 +14,8 @@ use serde_json::Value;
 
 use mfleet_connectors::{
     Connector, Endpoint,
-    mcp::{CallToolResult, ContentBlock, JsonObject, McpClient},
+    cache::{ToolCache, ToolSummary},
+    mcp::{CallToolResult, ContentBlock, JsonObject, McpClient, Tool},
     oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
 use mfleet_secrets::Secrets;
@@ -31,6 +34,19 @@ pub enum Command {
     List,
     /// Show a connector's configuration, login state, reachability, and tools.
     Show { name: String },
+    /// Search tools across configured connectors.
+    Search {
+        query: String,
+        /// Maximum number of matches.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Refetch tool lists even if cached.
+        #[arg(long)]
+        refresh: bool,
+        /// Print results and connector problems as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Log in to a connector that uses OAuth.
     Login { name: String },
     /// Delete a connector's stored OAuth tokens.
@@ -68,6 +84,12 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             stdout.flush().code(Failure::Operation)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Search {
+            query,
+            limit,
+            refresh,
+            json,
+        } => run_network(search::run(&query, limit, refresh, json)),
         Command::Show { name } => {
             let mut target = load(&name)?;
             run_network(show(&mut target))
@@ -141,6 +163,9 @@ struct Target {
     endpoint: Endpoint,
     /// Set when the connector uses OAuth.
     tokens: Option<TokenStore>,
+    /// Keyed on the endpoint as resolved, before an OAuth access token joins
+    /// its headers: the token changes on every refresh and must not change the key.
+    cache: Option<ToolCache>,
 }
 
 fn tokens(target: &Target) -> CliResult<&TokenStore> {
@@ -157,7 +182,7 @@ fn tokens(target: &Target) -> CliResult<&TokenStore> {
 }
 
 /// Opens the token store, checking first that tokens can be encrypted.
-fn open_tokens(config_dir: &std::path::Path, name: &str, url: &url::Url) -> Result<TokenStore> {
+fn open_tokens(config_dir: &Path, name: &str, url: &url::Url) -> Result<TokenStore> {
     let recipients = mfleet_secrets::age_recipients(config_dir)?;
     let state_dir = mfleet_config::state_dir()
         .context("could not resolve the state directory; set MFLEET_STATE_DIR")?;
@@ -178,22 +203,10 @@ fn network_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Error)
 
 fn load(name: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
-    if let Some(connector) = mfleet_connectors::load(&config_dir, name).code(Failure::Config)? {
-        // Decrypts the secrets file only if the connector references a secret.
-        let secrets = Secrets::from_config_dir(&config_dir);
-        let endpoint = connector
-            .resolve(|key| secrets.get(key))
-            .code(Failure::Config)?;
-        let tokens = match connector.auth {
-            Some(_) => Some(open_tokens(&config_dir, name, &endpoint.url).code(Failure::Config)?),
-            None => None,
-        };
-        return Ok(Target {
-            name: name.to_owned(),
-            connector,
-            endpoint,
-            tokens,
-        });
+    // Decrypts the secrets file only if the connector references a secret.
+    let secrets = Secrets::from_config_dir(&config_dir);
+    if let Some(target) = load_target(&config_dir, &secrets, name)? {
+        return Ok(target);
     }
     let directory = config_dir.join("connectors");
     let names = mfleet_connectors::list_names(&directory).code(Failure::Config)?;
@@ -206,6 +219,39 @@ fn load(name: &str) -> CliResult<Target> {
         Failure::Config,
         anyhow!("connector {name:?} not found\n  configured: {configured}"),
     ))
+}
+
+fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Option<Target>> {
+    let Some(connector) = mfleet_connectors::load(config_dir, name).code(Failure::Config)? else {
+        return Ok(None);
+    };
+    let endpoint = connector
+        .resolve(|key| secrets.get(key))
+        .code(Failure::Config)?;
+    let tokens = match connector.auth {
+        Some(_) => Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?),
+        None => None,
+    };
+    let cache = mfleet_config::cache_dir().map(|dir| ToolCache::new(&dir, name, &endpoint));
+    Ok(Some(Target {
+        name: name.to_owned(),
+        connector,
+        endpoint,
+        tokens,
+        cache,
+    }))
+}
+
+impl Target {
+    fn cache_tools(&self, tools: &[Tool]) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let summaries: Vec<_> = tools.iter().map(ToolSummary::from).collect();
+        if let Err(error) = cache.write(&summaries, SystemTime::now()) {
+            eprintln!("warning: connector {:?}: {error:#}", self.name);
+        }
+    }
 }
 
 fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
@@ -227,7 +273,6 @@ async fn connect(target: &mut Target) -> CliResult<McpClient> {
     }
     McpClient::connect(&target.endpoint)
         .await
-        .with_context(|| format!("could not connect to {}", target.connector.url))
         .map_err(|error| network_failure(&target.name, error))
 }
 
@@ -295,6 +340,7 @@ async fn show(target: &mut Target) -> CliResult<ExitCode> {
     let tools = client.list_tools().await;
     client.close().await;
     let tools = tools.map_err(|error| network_failure(&target.name, error))?;
+    target.cache_tools(&tools);
 
     writeln!(stdout, "Tools:").code(Failure::Operation)?;
     for tool in tools {
@@ -316,8 +362,9 @@ async fn help_for_tool(target: &mut Target, name: &str) -> CliResult<ExitCode> {
     let client = connect(target).await?;
     let tools = client.list_tools().await;
     client.close().await;
+    let tools = tools.map_err(|error| network_failure(&target.name, error))?;
+    target.cache_tools(&tools);
     let tool = tools
-        .map_err(|error| network_failure(&target.name, error))?
         .into_iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| (Failure::Usage, anyhow!("unknown tool {name:?}")))?;
