@@ -16,8 +16,8 @@ use rmcp::{
     transport::{TokioChildProcess, Transport},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{ChildStderr, Command},
+    io::{AsyncBufRead, AsyncBufReadExt, BufReader},
+    process::Command,
     sync::oneshot,
     task::JoinHandle,
     time::timeout,
@@ -148,7 +148,7 @@ impl StdioSession {
                 .flat_map(|secret| secret.split('\n').map(str::to_owned))
                 .collect::<Vec<_>>(),
         );
-        let stderr = tokio::spawn(log.capture(stderr, log_redactor, pid));
+        let stderr = tokio::spawn(log.capture(BufReader::new(stderr), log_redactor, pid));
         let (return_child, child_rx) = oneshot::channel();
         let transport = ChildTransport {
             child: Some((child, return_child)),
@@ -164,12 +164,12 @@ impl StdioSession {
     }
 
     pub(crate) async fn finish<T>(
-        self,
+        mut self,
         result: Result<T>,
         force: &CancellationToken,
         redactor: &Redactor,
     ) -> Result<T> {
-        let shutdown = match self.child.await {
+        let shutdown = match (&mut self.child).await {
             Ok(mut child) => {
                 tokio::select! {
                     biased;
@@ -186,10 +186,10 @@ impl StdioSession {
             }
             Err(error) => Err(error).context("could not recover MCP child process"),
         };
-        let mut stderr = self.stderr;
+        let stderr = &mut self.stderr;
         let captured = tokio::select! {
             _ = force.cancelled() => None,
-            result = timeout(Duration::from_secs(1), &mut stderr) => Some(result),
+            result = timeout(Duration::from_secs(1), &mut *stderr) => Some(result),
         };
         let (tail, logged) = match captured {
             Some(Ok(Ok((tail, result)))) => {
@@ -212,7 +212,7 @@ impl StdioSession {
             }
         };
         for error in [shutdown, logged].into_iter().filter_map(Result::err) {
-            warn_cleanup(&self.path, redactor, &error);
+            self.warn(redactor, &error);
         }
         result.map_err(|error| {
             let path = self.path;
@@ -294,12 +294,11 @@ impl Log {
 
     async fn capture(
         self,
-        stderr: ChildStderr,
+        mut reader: impl AsyncBufRead + Unpin,
         redactor: Redactor,
         pid: Option<u32>,
     ) -> (VecDeque<String>, io::Result<()>) {
         let prefix = pid.map_or_else(|| "[pid=-] ".to_owned(), |pid| format!("[pid={pid}] "));
-        let mut reader = BufReader::new(stderr);
         let mut tail = VecDeque::new();
         let mut line = Vec::new();
         let mut batch = Vec::new();
@@ -375,4 +374,96 @@ fn record_line(
         tail.pop_front();
     }
     tail.push_back(line.replace(char::is_control, " "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdio_log_rotates_only_after_exceeding_one_mebibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::new(&dir.path().join("connector.log")).unwrap();
+        log.append(&vec![b'a'; 1_048_575]).unwrap();
+        assert!(!log.previous.exists());
+        log.append(b"b").unwrap();
+        assert!(!log.previous.exists());
+        assert_eq!(fs::metadata(&log.path).unwrap().len(), 1_048_576);
+
+        log.append(b"c").unwrap();
+        let previous = fs::read(&log.previous).unwrap();
+        assert_eq!(previous.len(), 1_048_576);
+        assert!(previous.starts_with(b"a") && previous.ends_with(b"b"));
+        assert_eq!(fs::read(&log.path).unwrap(), b"c");
+    }
+
+    #[test]
+    fn stdio_log_never_rotates_an_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::new(&dir.path().join("connector.log")).unwrap();
+        let oversized_batch = vec![b'a'; 1_048_577];
+        log.append(&oversized_batch).unwrap();
+        assert!(!log.previous.exists());
+        assert_eq!(fs::read(&log.path).unwrap(), oversized_batch);
+    }
+
+    async fn capture(input: &[u8], chunk_size: usize) -> (String, VecDeque<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.log");
+        let (tail, result) = Log::new(&path)
+            .unwrap()
+            .capture(
+                BufReader::with_capacity(chunk_size, input),
+                Redactor::new(&["secret".into()]),
+                Some(42),
+            )
+            .await;
+        result.unwrap();
+        (fs::read_to_string(path).unwrap(), tail)
+    }
+
+    #[tokio::test]
+    async fn stdio_stderr_line_limit_includes_the_newline() {
+        let under = "a".repeat(16_382);
+        let at = "b".repeat(16_383);
+        let over = "c".repeat(16_384);
+        let input = format!("{under}\n{at}\n{over}\nend\n");
+        let (logged, tail) = capture(input.as_bytes(), 8192).await;
+        let omitted = "[stderr line omitted because it exceeds 16 KiB]";
+        assert_eq!(
+            logged,
+            format!("[pid=42] {under}\n[pid=42] {at}\n[pid=42] {omitted}\n[pid=42] end\n")
+        );
+        assert_eq!(tail, [under.as_str(), at.as_str(), omitted, "end"]);
+    }
+
+    #[tokio::test]
+    async fn stdio_stderr_splits_chunks_and_keeps_only_the_last_five_lines() {
+        let (logged, tail) =
+            capture(b"one\n\ntwo\nthree\nfour\nfive\nsix secret\nlast secret", 3).await;
+        assert_eq!(
+            logged,
+            concat!(
+                "[pid=42] one\n[pid=42] \n[pid=42] two\n[pid=42] three\n",
+                "[pid=42] four\n[pid=42] five\n[pid=42] six [redacted]\n[pid=42] last [redacted]\n",
+            )
+        );
+        assert_eq!(
+            tail,
+            ["three", "four", "five", "six [redacted]", "last [redacted]"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_stderr_eof_neither_adds_a_line_nor_drops_an_oversized_partial_line() {
+        let (logged, tail) = capture(b"complete\n", 4).await;
+        assert_eq!(logged, "[pid=42] complete\n");
+        assert_eq!(tail, ["complete"]);
+
+        // This read crosses the limit before any bytes enter the line buffer.
+        let (logged, tail) = capture(&vec![b'x'; 16_385], 16_385).await;
+        let omitted = "[stderr line omitted because it exceeds 16 KiB]";
+        assert_eq!(logged, format!("[pid=42] {omitted}\n"));
+        assert_eq!(tail, [omitted]);
+    }
 }

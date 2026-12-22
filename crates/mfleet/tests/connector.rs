@@ -1566,13 +1566,17 @@ async fn stdio_preserves_a_successful_call_when_stderr_drain_times_out() {
         return;
     }
     let config = tempfile::tempdir().unwrap();
-    if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
+    // Any resolved value that appears in cleanup diagnostics also needs redaction.
+    let connector = "private-connector-name";
+    let secrets = format!("test:\n  token: {STDIO_TOKEN:?}\n  name: {connector:?}\n");
+    if !write_secrets(&config, &secrets) {
         return;
     }
-    stdio_connector(&config, "local", "detached", SECRET_ENV);
+    let env = format!("{SECRET_ENV}  TEST_NAME: ${{secret:test.name}}\n");
+    stdio_connector(&config, connector, "detached", &env);
     let output = timeout(
         Duration::from_secs(5),
-        run(&config, &["call", "local", "stdio_echo", "{}"], None, 0),
+        run(&config, &["call", connector, "stdio_echo", "{}"], None, 0),
     )
     .await;
     // Release the fixture even if the CLI has failed to return.
@@ -1587,17 +1591,26 @@ async fn stdio_preserves_a_successful_call_when_stderr_drain_times_out() {
         stderr.contains("warning: timed out draining server stderr"),
         "{stderr}"
     );
-    assert!(!stderr.contains(STDIO_TOKEN), "{stderr}");
+    let redacted_path = stdio_log(&config, "[redacted]");
+    assert!(stderr.contains(redacted_path.to_str().unwrap()), "{stderr}");
+    assert!(
+        !stderr.contains(connector) && !stderr.contains(STDIO_TOKEN),
+        "{stderr}"
+    );
+
+    let log = fs::read_to_string(stdio_log(&config, connector)).unwrap();
+    assert!(log.contains("fixture stderr [redacted]"), "{log}");
+    assert!(!log.contains(STDIO_TOKEN), "{log}");
 }
 
 #[cfg(unix)]
-async fn assert_stdio_processes_exit(signals: &[&str], code: i32) {
+async fn assert_stdio_processes_exit(args: &[&str], signals: &[&str], code: i32) {
     if !python3_available() {
         return;
     }
     let config = tempfile::tempdir().unwrap();
     stdio_connector(&config, "hang", "hang", "");
-    let cli = connector_command(&config, &["search", "echo"])
+    let cli = connector_command(&config, args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1631,10 +1644,7 @@ async fn assert_stdio_processes_exit(signals: &[&str], code: i32) {
         );
     }
     let limit = if signals.len() > 1 { 3 } else { 27 };
-    let output = timeout(Duration::from_secs(limit), cli.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
+    let output = timeout(Duration::from_secs(limit), cli.wait_with_output()).await;
     for (index, pid) in pids.split_whitespace().enumerate() {
         let ps = Command::new("ps")
             .args(["-o", "stat=", "-p", pid])
@@ -1642,11 +1652,17 @@ async fn assert_stdio_processes_exit(signals: &[&str], code: i32) {
             .await
             .unwrap();
         let state = std::str::from_utf8(&ps.stdout).unwrap().trim();
-        assert!(
-            state.is_empty() || (index > 0 && state.starts_with('Z')),
-            "process {pid} is still running ({state})"
-        );
+        if !(state.is_empty() || (index > 0 && state.starts_with('Z'))) {
+            // Clean up the fixture before reporting a regression.
+            let leader = pids.split_whitespace().next().unwrap();
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{leader}")])
+                .status()
+                .await;
+            panic!("process {pid} is still running ({state})");
+        }
     }
+    let output = output.unwrap().unwrap();
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     if signals.is_empty() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1660,29 +1676,29 @@ async fn assert_stdio_processes_exit(signals: &[&str], code: i32) {
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_timeout_reaps_the_server_and_stops_its_child() {
-    assert_stdio_processes_exit(&[], 4).await;
+    assert_stdio_processes_exit(&["search", "echo"], &[], 4).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_ctrl_c_reaps_the_server_and_stops_its_child() {
-    assert_stdio_processes_exit(&["-INT"], 130).await;
+    assert_stdio_processes_exit(&["search", "echo"], &["-INT"], 130).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn stdio_sigterm_reaps_the_server_and_stops_its_child() {
-    assert_stdio_processes_exit(&["-TERM"], 143).await;
+async fn stdio_show_sigterm_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["show", "hang"], &["-TERM"], 143).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_sighup_reaps_the_server_and_stops_its_child() {
-    assert_stdio_processes_exit(&["-HUP"], 129).await;
+    assert_stdio_processes_exit(&["search", "echo"], &["-HUP"], 129).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_second_ctrl_c_skips_the_grace_period_and_reaps_the_server() {
-    assert_stdio_processes_exit(&["-INT", "-INT"], 130).await;
+    assert_stdio_processes_exit(&["search", "echo"], &["-INT", "-INT"], 130).await;
 }

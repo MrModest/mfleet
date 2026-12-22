@@ -113,15 +113,7 @@ impl Connector {
                     );
                     env.insert(name.clone(), value);
                 }
-                let cwd = match &stdio.cwd {
-                    Some(cwd) if cwd.is_absolute() => cwd.clone(),
-                    cwd => {
-                        let current = std::env::current_dir()
-                            .context("could not resolve the current working directory")?;
-                        cwd.as_ref()
-                            .map_or_else(|| current.clone(), |cwd| current.join(cwd))
-                    }
-                };
+                let cwd = stdio_working_directory(stdio.cwd.as_deref(), std::env::current_dir)?;
                 Ok(Endpoint::Stdio(StdioEndpoint {
                     config: stdio,
                     cwd,
@@ -129,6 +121,20 @@ impl Connector {
                     secrets,
                 }))
             }
+        }
+    }
+}
+
+fn stdio_working_directory(
+    cwd: Option<&Path>,
+    current_dir: impl FnOnce() -> io::Result<PathBuf>,
+) -> Result<PathBuf> {
+    match cwd {
+        Some(cwd) if cwd.is_absolute() => Ok(cwd.to_owned()),
+        cwd => {
+            let current =
+                current_dir().context("could not resolve the current working directory")?;
+            Ok(cwd.map_or_else(|| current.clone(), |cwd| current.join(cwd)))
         }
     }
 }
@@ -632,6 +638,30 @@ mod tests {
         };
         assert_eq!(endpoint.env["TOKEN"], "prefix-a/b +");
         assert_eq!(endpoint.secrets, ["a/b +"]);
+    }
+
+    #[test]
+    fn stdio_working_directory_resolves_relative_paths_from_the_invocation_directory() {
+        let invocation = tempfile::tempdir().unwrap();
+        let current_dir = || Ok(invocation.path().to_owned());
+        assert_eq!(
+            stdio_working_directory(None, current_dir).unwrap(),
+            invocation.path()
+        );
+        assert_eq!(
+            stdio_working_directory(Some(Path::new("workspace")), current_dir).unwrap(),
+            invocation.path().join("workspace"),
+        );
+    }
+
+    #[test]
+    fn stdio_absolute_working_directory_works_after_the_invocation_directory_disappears() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = stdio_working_directory(Some(workspace.path()), || {
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .unwrap();
+        assert_eq!(cwd, workspace.path());
     }
 
     #[test]
