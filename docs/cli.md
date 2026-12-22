@@ -49,9 +49,9 @@ headers:
 | `type` | yes | Only `mcp`, an MCP server over streamable HTTP. |
 | `url` | yes | HTTP or HTTPS URL of the server. It must not contain a username or password. |
 | `headers` | no | HTTP headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
-| `auth` | no | `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header. |
+| `auth` | no | `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header, and the `url` must then use HTTPS (plain HTTP only to `localhost` or a loopback address) and contain no references. |
 
-`connector show` prints `url` and `headers` as written, with references unresolved.
+`connector show` prints `url` and `headers` as written, with references unresolved. For an OAuth client secret it prints only `configured`.
 
 ### References
 
@@ -95,7 +95,7 @@ url: https://mcp.notion.com/mcp
 auth: oauth
 ```
 
-mfleet finds the authorization server through the MCP server's metadata and registers itself as a client there. A server that only accepts a client registered in advance takes its ID, and optionally a secret, which may be a reference:
+mfleet finds the authorization server through the MCP server's protected resource metadata and registers itself as a client there. Before it registers or opens a browser, it checks that the metadata names exactly the connector's `url` as its resource, that the authorization server advertises PKCE with S256, and that the authorization server's endpoints use HTTPS (plain HTTP only to this host). The requested scopes come from the server's challenge, else from its protected resource metadata. A server that only accepts a client registered in advance takes its ID, and optionally a secret, which may be a reference:
 
 ```yaml
 auth:
@@ -104,15 +104,15 @@ auth:
     client_secret: ${secret:notion.client_secret}
 ```
 
-`mfleet connector login <name>` prints the authorization URL and opens it with `$BROWSER`, or with `xdg-open` (`open` on macOS) when `BROWSER` is unset. The authorization server redirects the browser to `http://127.0.0.1:<random port>/callback`, where mfleet receives the code and exchanges it for tokens, using PKCE. On a host without a browser, open the URL on another machine and paste the address the browser ends up on into the terminal. mfleet uses whichever arrives first and gives up after 5 minutes. `mfleet connector logout <name>` deletes the connector's tokens.
+`mfleet connector login <name>` prints the authorization URL and opens it with `$BROWSER`, or with `xdg-open` (`open` on macOS) when `BROWSER` is unset. The authorization server redirects the browser to `http://127.0.0.1:<random port>/callback`, where mfleet receives the code and exchanges it for tokens, using PKCE. On a host without a browser, open the URL on another machine and paste the address the browser ends up on into the terminal. A redirect counts only when it is that callback address with this login's `state`, and with the expected issuer if it names one; anything else, including a refusal that fails these checks, is ignored. mfleet uses the first redirect that counts and gives up after 5 minutes. A refusal or a timeout exits 5 with the `run: mfleet connector login <name>` hint. `mfleet connector logout <name>` deletes the connector's tokens.
 
-Every command that contacts the server refreshes an expired access token first, without asking. When no tokens are stored, or the authorization server rejects the refresh token, the command exits with code 5 and says to run `mfleet connector login <name>`. So does a 401 from the server. `connector show` prints the login state (`logged in`, `access token expired, will refresh`, or `login required`) before it contacts the server. It never prints a token.
+Every command that contacts the server first refreshes an access token that has expired or expires within 30 seconds (or within half its lifetime, if that is shorter), without asking. Without a refresh token, the access token is used until it expires. When no tokens are stored, or the authorization server rejects the refresh token, the command exits with code 5 and says to run `mfleet connector login <name>`. So does a 401 from the server. A stored login belongs to the `url` it was granted for: after the `url` changes, the connector needs a new login, so a token never goes to a URL it was not issued for. `connector show` prints the login state (`logged in`, `access token due for a refresh, which happens on the next use`, or `login required`) before it contacts the server, using the same rules. It never prints a token.
 
 ### Token file
 
 Tokens are kept on the host that logged in, in `<state dir>/tokens.sops.yml`. The state dir is `$MFLEET_STATE_DIR`, else `$XDG_STATE_HOME/mfleet`, else `~/.local/state/mfleet`. It is separate from the config dir because the config dir may be synced across hosts, and refresh tokens that the server rotates must not be shared.
 
-The file holds the tokens, the registered client ID, and the authorization server's metadata for every OAuth connector. mfleet encrypts it with sops for the age recipients listed in the metadata of `<config dir>/secrets.sops.yml`. That file must exist and be encrypted with at least one age key, or an OAuth command fails with a config error. Plaintext tokens only pass through pipes to and from sops. mfleet writes the encrypted output to a temporary file with mode 0600 in the state dir and renames it over the old file. A lock on `tokens.sops.yml.lock` makes parallel mfleet processes refresh one at a time, so none of them loses a rotated refresh token.
+The file holds, for every OAuth connector, the URL the login was granted for, the tokens, the registered client ID, and the authorization server's metadata. mfleet encrypts it with sops for the age recipients listed in the metadata of `<config dir>/secrets.sops.yml`. All of it is one JSON string under the key `data`, and sops runs with `--config /dev/null`, so neither connector names nor a `.sops.yaml` can leave anything in plaintext. mfleet also refuses to write sops output whose `data` is not encrypted. That file must exist and be encrypted with at least one age key, or an OAuth command fails with a config error. Plaintext tokens only pass through pipes to and from sops. mfleet writes the encrypted output to a temporary file with mode 0600 in the state dir and renames it over the old file. A lock on `tokens.sops.yml.lock` makes parallel mfleet processes refresh one at a time, so none of them loses a rotated refresh token.
 
 Access tokens, refresh tokens, and a client secret are redacted from output like any other secret.
 

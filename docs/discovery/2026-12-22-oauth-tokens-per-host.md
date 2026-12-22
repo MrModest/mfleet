@@ -32,6 +32,11 @@ up with one registered client per host and connector.
   central server in the [shared state note](2026-12-20-shared-state-across-machines.md).
 - Keep the encryption key in 1Password, as the connectors note suggests
   for `secrets.sops.yml`.
+- Support Client ID Metadata Documents (CIMD, SEP-991) for `auth: oauth`.
+  rmcp can use one instead of dynamic registration, which also avoids a
+  new client per host, and some providers offer CIMD without dynamic
+  registration. It needs a published HTTPS URL that serves mfleet's client
+  metadata, which mfleet does not have. Raised in the review of PR #10.
 
 ## Open questions
 
