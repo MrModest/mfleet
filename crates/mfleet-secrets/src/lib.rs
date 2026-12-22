@@ -1,3 +1,7 @@
+mod encrypted_file;
+
+pub use encrypted_file::{EncryptedFile, age_recipients};
+
 use std::{
     cell::OnceCell,
     ffi::{OsStr, OsString},
@@ -39,7 +43,13 @@ impl Secrets {
         let tree = match self.tree.get() {
             Some(tree) => tree,
             None => {
-                let tree = decrypt(&self.program, &self.path, key)?;
+                if !self.path.is_file() {
+                    bail!(
+                        "secret {key:?} is referenced, but the secrets file {} does not exist",
+                        self.path.display()
+                    );
+                }
+                let tree = decrypt(&self.program, &self.path)?;
                 self.tree.get_or_init(|| tree)
             }
         };
@@ -47,13 +57,7 @@ impl Secrets {
     }
 }
 
-fn decrypt(program: impl AsRef<OsStr>, path: &Path, key: &str) -> Result<Value> {
-    if !path.is_file() {
-        bail!(
-            "secret {key:?} is referenced, but the secrets file {} does not exist",
-            path.display()
-        );
-    }
+fn decrypt(program: impl AsRef<OsStr>, path: &Path) -> Result<Value> {
     let output = match Command::new(program)
         .args(["--decrypt", "--output-type", "json"])
         .arg(path)
@@ -189,7 +193,7 @@ mod tests {
     /// Runs `decrypt` with a stand-in for sops on an existing file.
     fn decrypt_error(program: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        format!("{:#}", decrypt(program, &path, "a").unwrap_err())
+        format!("{:#}", decrypt(program, &path).unwrap_err())
     }
 
     #[test]

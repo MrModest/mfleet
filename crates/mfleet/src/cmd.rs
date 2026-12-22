@@ -7,6 +7,7 @@ pub(crate) enum Failure {
     Usage = 2,
     Config = 3,
     Connection = 4,
+    Login = 5,
 }
 
 pub(crate) type CliResult<T> = Result<T, (Failure, anyhow::Error)>;
