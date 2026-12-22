@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod mcp;
 pub mod oauth;
 pub mod template;
@@ -10,8 +11,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use http::{HeaderName, HeaderValue};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use http::{HeaderName, HeaderValue, header};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
 use url::Url;
 
@@ -79,7 +80,8 @@ impl Connector {
         };
         let url = checked
             .and_then(|()| parse_url(&url))
-            .with_context(|| format!("invalid URL {} in {}", self.url, self.path.display()))?;
+            .with_context(|| format!("invalid resolved URL in {}", self.path.display()))?;
+        collect_query_credentials(&url, &mut secrets);
         let mut headers = HashMap::new();
         for (name, value) in &self.headers {
             let value = value.render(&mut |key| {
@@ -93,8 +95,24 @@ impl Connector {
                     self.path.display()
                 )
             })?;
+            let name = HeaderName::try_from(name.as_str())?;
+            if let Ok(text) = value.to_str() {
+                let credential =
+                    if name == header::AUTHORIZATION || name == header::PROXY_AUTHORIZATION {
+                        Some(text.split_once(' ').map_or(text, |(_, value)| value.trim()))
+                    } else if matches!(name.as_str(), "x-api-key" | "api-key" | "x-auth-token") {
+                        Some(text)
+                    } else {
+                        None
+                    };
+                if let Some(credential) = credential
+                    && !secrets.iter().any(|secret| secret == credential)
+                {
+                    secrets.push(credential.to_owned());
+                }
+            }
             value.set_sensitive(true);
-            headers.insert(HeaderName::try_from(name.as_str())?, value);
+            headers.insert(name, value);
         }
         let oauth = match &self.auth {
             Some(auth) => {
@@ -119,6 +137,30 @@ impl Connector {
             secrets,
             oauth,
         })
+    }
+}
+
+// Literal credentials also need redaction when a server echoes them or an
+// HTTP error includes the request URL.
+fn collect_query_credentials(url: &Url, secrets: &mut Vec<String>) {
+    if let Some(query) = url.query() {
+        for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            let name = percent_decode_str(name)
+                .decode_utf8_lossy()
+                .to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "token" | "access_token" | "api_key" | "apikey"
+            ) {
+                secrets.push(value.to_owned());
+                let decoded = value.replace('+', " ");
+                secrets.push(
+                    percent_decode_str(&decoded)
+                        .decode_utf8_lossy()
+                        .into_owned(),
+                );
+            }
+        }
     }
 }
 
@@ -202,6 +244,15 @@ pub fn list(config_dir: &Path) -> Result<Vec<String>> {
 
 /// Lists connector names from the connectors directory without opening any files.
 pub fn list_names(directory: &Path) -> Result<Vec<String>> {
+    let mut names = scan_names(directory)?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// Reads connector names and retains problems with individual directory entries.
+pub fn scan_names(directory: &Path) -> Result<Vec<Result<String>>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -212,16 +263,28 @@ pub fn list_names(directory: &Path) -> Result<Vec<String>> {
 
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
-        let path = entry.path();
-        if path.extension() == Some(OsStr::new("yml")) && !entry.file_type()?.is_dir() {
+        let name = (|| {
+            let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
+            let path = entry.path();
+            if path.extension() != Some(OsStr::new("yml")) {
+                return Ok(None);
+            }
+            if entry
+                .file_type()
+                .with_context(|| format!("reading {}", path.display()))?
+                .is_dir()
+            {
+                return Ok(None);
+            }
             let name = path.file_stem().and_then(OsStr::to_str).with_context(|| {
                 format!("connector filename is not valid UTF-8: {}", path.display())
             })?;
-            names.push(name.to_owned());
+            Ok(Some(name.to_owned()))
+        })();
+        if let Some(name) = name.transpose() {
+            names.push(name);
         }
     }
-    names.sort_unstable();
     Ok(names)
 }
 
@@ -413,7 +476,7 @@ mod tests {
     #[test]
     fn resolve_errors_name_the_field_but_not_the_value() {
         for (url, field) in [
-            ("https://${secret:key}/mcp", "https://${secret:key}/mcp"),
+            ("https://${secret:key}/mcp", "invalid resolved URL"),
             ("https://example.com/?k=${secret:key}", "X-Key"),
         ] {
             let data = format!("type: mcp\nurl: {url}\nheaders:\n  X-Key: ${{secret:key}}\n");
@@ -494,7 +557,7 @@ mod tests {
             let error = connector.resolve(|_| Ok(value.into())).err().unwrap();
             let message = format!("{error:#}");
             assert!(message.contains("must not be . or .."), "{url}: {message}");
-            assert!(message.contains(url), "{message}");
+            assert!(message.contains(FILE), "{message}");
         }
         for (url, value) in [
             ("https://x/a/${secret:s}/mcp", "..."),

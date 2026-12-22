@@ -17,6 +17,10 @@ mfleet
 ├── connector
 │   ├── list                              configured connectors
 │   ├── show <name>                       config, where it came from, login state, reachability, tools
+│   ├── search <query>                    find tools across connectors
+│   │   ├── --limit <N>                   maximum results (default 10)
+│   │   ├── --refresh                     refetch every tool list
+│   │   └── --json                        results and connector problems
 │   ├── call <name> <tool>
 │   │   ├── --help                        description + input schema
 │   │   ├── '<json>'                      inline payload
@@ -116,7 +120,19 @@ The file holds, for every OAuth connector, the URL the login was granted for, th
 
 Access tokens, refresh tokens, and a client secret are redacted from output like any other secret.
 
+## Search connector tools
+
+Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other tools rank by the number of query words matched, with extra weight for name matches and rarer words. Each result shows the connector, tool name, and first line of the description. `--limit N` defaults to 10 and limits matches only.
+
+Tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. A change to the resolved URL or configured headers invalidates the entry. The cache stores redacted tool names and descriptions and an endpoint fingerprint. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools.
+
+If a refresh fails, search lists the problem after the matches on stdout. It reports the age of any cached list it used and explicitly says when a connector had no tools it could search. With `--json`, stdout is an object containing `results` and `problems` arrays. Each result has `connector`, `tool`, and `description`. Each problem has `connector` (null for a directory-wide problem), `reason`, `fix`, `tools_searched`, and `cached_age_seconds` (null when no cached list was used).
+
+Search exits 0 if at least one tool list was searched, even if it was empty, no tools matched, or some connectors failed. If no list could be searched, it exits 4 if any connector was unreachable or failed during discovery, and 3 for configuration problems or an empty connector directory. A query with no words or numbers exits 2.
+
 ## Output
+
+**Connector output must make every connector failure visible in the result itself.** Identify the failed connector, explain the reason, and tell the agent to stop and ask the user to fix it. Include the exact fix command when one exists. If a connector was skipped or its cached data was used, say so explicitly. An agent needs this information before it can decide whether to use the results.
 
 Commands print human-readable output by default. `--json` prints machine-readable output where a command supports it.
 
