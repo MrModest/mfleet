@@ -370,8 +370,16 @@ fn assert_no_token(output: &Output) {
     );
 }
 
+/// Fails a test whose mfleet hangs, such as a login that waits for a
+/// redirect that never comes, long before the 5-minute login timeout.
+async fn within<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .expect("mfleet did not finish within 30 s")
+}
+
 async fn run(fixture: &Fixture, args: &[&str], code: i32) -> Output {
-    let output = command(fixture, args).output().await.unwrap();
+    let output = within(command(fixture, args).output()).await.unwrap();
     assert_eq!(output.status.code(), Some(code), "{args:?}\n{output:?}");
     assert_no_token(&output);
     output
@@ -401,7 +409,7 @@ async fn start_login(fixture: &Fixture, name: &str) -> PendingLogin {
     let url = loop {
         let mut line = String::new();
         assert_ne!(
-            stderr.read_line(&mut line).await.unwrap(),
+            within(stderr.read_line(&mut line)).await.unwrap(),
             0,
             "login printed no URL: {printed}"
         );
@@ -432,8 +440,10 @@ impl PendingLogin {
     }
 
     async fn finish(mut self, code: i32) -> Output {
-        self.stderr.read_to_string(&mut self.printed).await.unwrap();
-        let mut output = self.child.wait_with_output().await.unwrap();
+        within(self.stderr.read_to_string(&mut self.printed))
+            .await
+            .unwrap();
+        let mut output = within(self.child.wait_with_output()).await.unwrap();
         output.stderr = self.printed.into_bytes();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         assert_no_token(&output);
@@ -542,7 +552,7 @@ async fn parallel_calls_share_rotated_tokens() {
         })
         .collect();
     for child in children {
-        let output = child.wait_with_output().await.unwrap();
+        let output = within(child.wait_with_output()).await.unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_no_token(&output);
     }
@@ -704,29 +714,37 @@ async fn login_accepts_the_loopback_redirect_while_stdin_stays_open() {
         redirect.path(),
         login.query["state"]
     );
-    let answer = http_get(&address, &path).await;
+    // The request arrives in two pieces, split inside the request line.
+    let answer = http_get_split(&address, &path).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(answer.ends_with("You can close this tab."), "{answer}");
 
     // stdin stays open and idle; mfleet must still exit.
     let stdin = login.child.stdin.take().unwrap();
-    login
-        .stderr
-        .read_to_string(&mut login.printed)
+    within(login.stderr.read_to_string(&mut login.printed))
         .await
         .unwrap();
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        login.child.wait_with_output(),
-    )
-    .await
-    .expect("login waited for stdin after the redirect")
-    .unwrap();
+    let output = within(login.child.wait_with_output()).await.unwrap();
     drop(stdin);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(text(&output.stdout), "Logged in to test.\n");
     assert!(!fixture.with(|auth| auth.codes_seen.contains(&"bad-code".to_owned())));
     run(&fixture, &["call", "test", "echo", PAYLOAD], 0).await;
+}
+
+/// Like http_get, but sends the request in two writes, the first ending in
+/// the middle of the path, so mfleet must read until the end of the head.
+async fn http_get_split(address: &str, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    let (first, rest) = request.split_at(10);
+    stream.write_all(first.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    stream.write_all(rest.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    within(stream.read_to_string(&mut answer)).await.unwrap();
+    answer
 }
 
 async fn http_get(address: &str, path: &str) -> String {
@@ -736,7 +754,7 @@ async fn http_get(address: &str, path: &str) -> String {
         .await
         .unwrap();
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
+    within(stream.read_to_string(&mut answer)).await.unwrap();
     answer
 }
 
@@ -834,4 +852,29 @@ async fn tokens_stay_encrypted_whatever_the_name_or_sops_config() {
     );
     assert!(stored.starts_with("data: ENC[AES256_GCM,"), "{stored}");
     run(&fixture, &["call", "x_unencrypted", "echo", PAYLOAD], 0).await;
+}
+
+#[tokio::test]
+async fn state_dir_falls_back_to_xdg_state_home_then_home() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    let dirs = tempfile::tempdir().unwrap();
+    for (variable, file) in [
+        ("XDG_STATE_HOME", "xdg/mfleet/tokens.sops.yml"),
+        ("HOME", "home/.local/state/mfleet/tokens.sops.yml"),
+    ] {
+        let base = dirs.path().join(file.split('/').next().unwrap());
+        // logout rewrites the token file, so it shows where the file goes.
+        let mut command = command(&fixture, &["logout", "test"]);
+        command
+            .env_remove("MFLEET_STATE_DIR")
+            .env_remove("XDG_STATE_HOME")
+            .env(variable, &base);
+        let output = within(command.output()).await.unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(dirs.path().join(file).is_file(), "{variable}: {file}");
+    }
+    assert!(!fixture.state.path().join("tokens.sops.yml").exists());
 }

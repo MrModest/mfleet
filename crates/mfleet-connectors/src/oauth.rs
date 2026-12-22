@@ -776,6 +776,56 @@ mod tests {
     }
 
     #[test]
+    fn login_required_says_so() {
+        assert_eq!(LoginRequired.to_string(), "authorization required");
+    }
+
+    #[test]
+    fn expiry_is_measured_against_the_real_clock() {
+        let real_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let tokens = json!({"access_token": "a", "expires_in": 600, "refresh_token": "r"});
+        assert_eq!(
+            state(tokens.clone(), Some(real_now), now()),
+            LoginState::LoggedIn
+        );
+        assert_eq!(
+            state(tokens, Some(real_now - 3600), now()),
+            LoginState::Refreshable
+        );
+    }
+
+    #[test]
+    fn refresh_lock_is_released_when_rmcp_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::parse("https://mcp.example.com/mcp").unwrap();
+        let store = TokenStore::new(dir.path(), "x", &url, Vec::new());
+        let (done, finished) = std::sync::mpsc::channel();
+        // On a thread, so a lock that is never released fails the test
+        // instead of hanging it.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let first = store.acquire_refresh_guard().await.unwrap();
+                assert!(first.is_some());
+                // While held, saving must not try to take the lock again.
+                assert!(store.lock_unless_held().unwrap().is_none());
+                drop(first);
+                let second = store.acquire_refresh_guard().await.unwrap();
+                assert!(second.is_some(), "the guard was not released");
+            });
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the refresh lock was not released");
+    }
+
+    #[test]
     fn remembers_each_token_once() {
         let url = Url::parse("https://mcp.example.com/mcp").unwrap();
         let store = TokenStore::new(Path::new("/nonexistent"), "x", &url, Vec::new());

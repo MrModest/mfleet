@@ -354,6 +354,28 @@ mod tests {
     }
 
     #[test]
+    fn spawn_failures_name_the_cause() {
+        let path = Path::new("tokens.sops.yml");
+        let error = encrypt(
+            OsStr::new("mfleet-test-no-such-sops"),
+            &json!({}),
+            &[],
+            path,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "sops is not on PATH; it is needed to encrypt tokens.sops.yml"
+        );
+        // Running a directory fails with "permission denied", not "not found".
+        let error = encrypt(OsStr::new("/"), &json!({}), &[], path).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("could not run sops: "),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn failed_encryption_keeps_the_old_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokens.sops.yml");
