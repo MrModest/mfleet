@@ -35,7 +35,7 @@ impl Template {
                 rest = after;
             } else if let Some(after) = rest.strip_prefix("${") {
                 let Some((reference, after)) = after.split_once('}') else {
-                    bail!("unclosed reference in {raw:?}; write $${{ for a literal ${{");
+                    bail!("unclosed reference; write $${{ for a literal ${{");
                 };
                 if !text.is_empty() {
                     parts.push(Part::Text(std::mem::take(&mut text)));

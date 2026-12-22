@@ -20,11 +20,20 @@ pub struct ToolSummary {
     pub description: Option<String>,
 }
 
+impl From<&Tool> for ToolSummary {
+    fn from(tool: &Tool) -> Self {
+        Self {
+            name: tool.name.to_string(),
+            description: tool.description.as_deref().map(str::to_owned),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
-struct Entry {
+struct Entry<T> {
     endpoint_fingerprint: [u8; 32],
     fetched_at: u64,
-    tools: Vec<ToolSummary>,
+    tools: T,
 }
 
 pub struct CachedTools {
@@ -57,7 +66,7 @@ impl ToolCache {
     /// Missing, unreadable, invalid, and mismatched entries can all be refetched.
     pub fn read(&self, now: SystemTime) -> Option<CachedTools> {
         let file = File::open(&self.file).ok()?;
-        let entry: Entry = serde_json::from_reader(BufReader::new(file)).ok()?;
+        let entry: Entry<Vec<ToolSummary>> = serde_json::from_reader(BufReader::new(file)).ok()?;
         if entry.endpoint_fingerprint != self.fingerprint {
             return None;
         }
@@ -72,21 +81,12 @@ impl ToolCache {
     }
 
     /// Store only metadata already redacted by McpClient::list_tools.
-    pub fn write(&self, tools: &[Tool], now: SystemTime) -> Result<()> {
-        self.write_entry(
-            tools
-                .iter()
-                .map(|tool| ToolSummary {
-                    name: tool.name.to_string(),
-                    description: tool.description.as_deref().map(str::to_owned),
-                })
-                .collect(),
-            now,
-        )
-        .context("could not write the connector tool cache")
+    pub fn write(&self, tools: &[ToolSummary], now: SystemTime) -> Result<()> {
+        self.write_entry(tools, now)
+            .context("could not write the connector tool cache")
     }
 
-    fn write_entry(&self, tools: Vec<ToolSummary>, now: SystemTime) -> Result<()> {
+    fn write_entry(&self, tools: &[ToolSummary], now: SystemTime) -> Result<()> {
         let entry = Entry {
             endpoint_fingerprint: self.fingerprint,
             fetched_at: now.duration_since(UNIX_EPOCH)?.as_secs(),

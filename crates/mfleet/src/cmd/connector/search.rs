@@ -28,11 +28,15 @@ struct Match<'a> {
 
 #[derive(Serialize)]
 struct Problem {
+    #[serde(skip)]
+    kind: Failure,
     connector: Option<String>,
     reason: String,
     fix: String,
     tools_searched: bool,
     cached_age_seconds: Option<u64>,
+    #[serde(skip)]
+    stale_cache: bool,
 }
 
 #[derive(Serialize)]
@@ -45,25 +49,21 @@ struct Report<'a> {
 struct Search {
     catalogs: Vec<(String, Vec<ToolSummary>)>,
     problems: Vec<Problem>,
-    connection_failed: bool,
 }
 
 impl Search {
-    fn problem(
-        &mut self,
-        connector: Option<String>,
-        reason: String,
-        fix: String,
-        tools_searched: bool,
-        cached_age_seconds: Option<u64>,
-    ) {
-        self.problems.push(Problem {
-            connector,
-            reason,
-            fix: format!("Stop and ask the user to {fix}"),
-            tools_searched,
-            cached_age_seconds,
-        });
+    fn exit_code(&self) -> ExitCode {
+        if !self.catalogs.is_empty() {
+            return ExitCode::SUCCESS;
+        }
+        // Connection failures take precedence over configuration failures.
+        ExitCode::from(
+            self.problems
+                .iter()
+                .map(|problem| problem.kind as u8)
+                .max()
+                .unwrap_or(Failure::Config as u8),
+        )
     }
 
     fn record(&mut self, completed: Completed) {
@@ -71,27 +71,18 @@ impl Search {
             name,
             tools,
             result,
-            cached_age_seconds,
+            cache_used,
         } = completed;
-        let searched = tools.is_some();
         if let Err((kind, error)) = result {
-            self.connection_failed |= matches!(kind, Failure::Connection);
-            let fix = match kind {
-                Failure::Operation => {
-                    "check that MFLEET_CACHE_DIR points to a writable directory.".into()
-                }
-                _ => format!(
-                    "restore server reachability or update the connector credentials. Check the connector with `mfleet connector show {}`.",
-                    shell_arg(&name),
-                ),
-            };
-            self.problem(
-                Some(name.clone()),
-                format!("{error:#}"),
-                fix,
-                searched,
-                cached_age_seconds,
-            );
+            self.problems.push(Problem {
+                kind,
+                connector: Some(name.clone()),
+                reason: problem_reason(&error),
+                fix: connector_fix(kind, &name),
+                tools_searched: tools.is_some(),
+                cached_age_seconds: cache_used.as_ref().map(|cache| cache.age.as_secs()),
+                stale_cache: cache_used.is_some_and(|cache| cache.stale),
+            });
         }
         if let Some(tools) = tools {
             self.catalogs.push((name, tools));
@@ -103,7 +94,12 @@ struct Completed {
     name: String,
     tools: Option<Vec<ToolSummary>>,
     result: CliResult<()>,
-    cached_age_seconds: Option<u64>,
+    cache_used: Option<CacheUse>,
+}
+
+struct CacheUse {
+    age: Duration,
+    stale: bool,
 }
 
 pub(super) async fn run(
@@ -112,13 +108,17 @@ pub(super) async fn run(
     refresh: bool,
     json: bool,
 ) -> CliResult<ExitCode> {
-    let terms: BTreeSet<_> = ranking::tokenize(query).into_iter().collect();
-    if terms.is_empty() {
+    let words = ranking::tokenize(query);
+    if words.is_empty() {
         return Err((
             Failure::Usage,
             anyhow!("search query must contain a word or number"),
         ));
     }
+    let terms: BTreeSet<_> = words
+        .into_iter()
+        .filter(|word| !ranking::is_stopword(word))
+        .collect();
 
     let mut search = Search::default();
     gather(&mut search, refresh).await?;
@@ -127,15 +127,7 @@ pub(super) async fn run(
             .cmp(&b.connector)
             .then_with(|| a.reason.cmp(&b.reason))
     });
-    let code = if search.catalogs.is_empty() {
-        ExitCode::from(if search.connection_failed {
-            Failure::Connection
-        } else {
-            Failure::Config
-        } as u8)
-    } else {
-        ExitCode::SUCCESS
-    };
+    let code = search.exit_code();
 
     let results = ranking::rank(query, &terms, &search.catalogs, limit)
         .into_iter()
@@ -155,21 +147,23 @@ pub(super) async fn run(
         results,
         problems: search.problems,
     };
-    write_report(&report, json).code(Failure::Operation)?;
+    write_report(query, &report, json).code(Failure::Operation)?;
     Ok(code)
 }
 
 async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
     let dir = match config_dir() {
         Ok(dir) => dir,
-        Err((_, error)) => {
-            search.problem(
-                None,
-                error.to_string(),
-                "set MFLEET_CONFIG_DIR.".into(),
-                false,
-                None,
-            );
+        Err((kind, error)) => {
+            search.problems.push(Problem {
+                kind,
+                connector: None,
+                reason: problem_reason(&error),
+                fix: fix("set MFLEET_CONFIG_DIR."),
+                tools_searched: false,
+                cached_age_seconds: None,
+                stale_cache: false,
+            });
             return Ok(());
         }
     };
@@ -177,24 +171,31 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
     let names = match mfleet_connectors::scan_names(&directory) {
         Ok(names) => names,
         Err(error) => {
-            search.problem(
-                None,
-                format!("{error:#}"),
-                "fix access to the connectors directory.".into(),
-                false,
-                None,
-            );
+            search.problems.push(Problem {
+                kind: Failure::Config,
+                connector: None,
+                reason: problem_reason(&error),
+                fix: fix("fix access to the connectors directory."),
+                tools_searched: false,
+                cached_age_seconds: None,
+                stale_cache: false,
+            });
             return Ok(());
         }
     };
     if names.is_empty() {
-        search.problem(
-            None,
-            "No connectors are configured.".into(),
-            format!("add connector files to {}.", directory.display()),
-            false,
-            None,
-        );
+        search.problems.push(Problem {
+            kind: Failure::Config,
+            connector: None,
+            reason: "No connectors are configured.".into(),
+            fix: fix(format_args!(
+                "add connector files to {}.",
+                directory.display()
+            )),
+            tools_searched: false,
+            cached_age_seconds: None,
+            stale_cache: false,
+        });
         return Ok(());
     }
 
@@ -205,33 +206,35 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
         let name = match name {
             Ok(name) => name,
             Err(error) => {
-                search.problem(
-                    None,
-                    format!("{error:#}"),
-                    "fix the connector file named in the error.".into(),
-                    false,
-                    None,
-                );
+                search.problems.push(Problem {
+                    kind: Failure::Config,
+                    connector: None,
+                    reason: problem_reason(&error),
+                    fix: fix("fix the connector file named in the error."),
+                    tools_searched: false,
+                    cached_age_seconds: None,
+                    stale_cache: false,
+                });
                 continue;
             }
         };
-        let target = match load_target(&dir, &secrets, &name) {
-            Ok(Some(target)) => target,
-            outcome => {
-                let reason = match outcome {
-                    Err((_, error)) => error.to_string().lines().next().unwrap_or_default().into(),
-                    _ => "The connector file disappeared during search.".into(),
-                };
-                search.problem(
-                    Some(name.clone()),
-                    reason,
-                    format!(
-                        "fix the connector configuration and any referenced secrets, then run `mfleet connector show {}`.",
-                        shell_arg(&name),
-                    ),
-                    false,
-                    None,
-                );
+        let target = load_target(&dir, &secrets, &name).and_then(|target| {
+            target
+                .context("The connector file disappeared during search.")
+                .code(Failure::Config)
+        });
+        let target = match target {
+            Ok(target) => target,
+            Err((kind, error)) => {
+                search.problems.push(Problem {
+                    kind,
+                    reason: problem_reason(&error),
+                    fix: connector_fix(kind, &name),
+                    connector: Some(name),
+                    tools_searched: false,
+                    cached_age_seconds: None,
+                    stale_cache: false,
+                });
                 continue;
             }
         };
@@ -258,7 +261,7 @@ async fn refresh_tools(mut target: Target, cache: Option<ToolCache>, refresh: bo
             name: target.name,
             tools: cached.map(|entry| entry.tools),
             result: Ok(()),
-            cached_age_seconds: None,
+            cache_used: None,
         };
     }
 
@@ -275,6 +278,7 @@ async fn refresh_tools(mut target: Target, cache: Option<ToolCache>, refresh: bo
 
     match outcome {
         Ok(tools) => {
+            let tools: Vec<_> = tools.iter().map(ToolSummary::from).collect();
             let result = cache
                 .as_ref()
                 .map_or_else(
@@ -284,27 +288,43 @@ async fn refresh_tools(mut target: Target, cache: Option<ToolCache>, refresh: bo
                 .code(Failure::Operation);
             Completed {
                 name: target.name,
-                tools: Some(
-                    tools
-                        .into_iter()
-                        .map(|tool| ToolSummary {
-                            name: tool.name.into_owned(),
-                            description: tool
-                                .description
-                                .map(|description| description.into_owned()),
-                        })
-                        .collect(),
-                ),
+                tools: Some(tools),
                 result,
-                cached_age_seconds: None,
+                cache_used: None,
             }
         }
         Err(error) => Completed {
             name: target.name,
-            cached_age_seconds: cached.as_ref().map(|entry| entry.age.as_secs()),
+            cache_used: cached.as_ref().map(|entry| CacheUse {
+                age: entry.age,
+                stale: !entry.is_fresh(),
+            }),
             tools: cached.map(|entry| entry.tools),
             result: Err(error),
         },
+    }
+}
+
+fn problem_reason(error: &anyhow::Error) -> String {
+    one_line(&format!("{error:#}"))
+}
+
+fn fix(action: impl std::fmt::Display) -> String {
+    format!("Stop and ask the user to {action}")
+}
+
+fn connector_fix(kind: Failure, name: &str) -> String {
+    match kind {
+        Failure::Operation => fix("check that MFLEET_CACHE_DIR points to a writable directory."),
+        Failure::Usage => fix("check the search arguments with `mfleet connector search --help`."),
+        Failure::Config => fix(format_args!(
+            "fix the connector configuration and any referenced secrets, then run `mfleet connector show {}`.",
+            shell_arg(name),
+        )),
+        Failure::Connection | Failure::Login => fix(format_args!(
+            "restore server reachability or update the connector credentials. Check the connector with `mfleet connector show {}`.",
+            shell_arg(name),
+        )),
     }
 }
 
@@ -320,12 +340,15 @@ fn shell_arg(name: &str) -> String {
     }
 }
 
-fn write_report(report: &Report<'_>, json: bool) -> io::Result<()> {
+fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if json {
         serde_json::to_writer(&mut out, report)?;
         writeln!(out)?;
     } else {
+        if report.results.is_empty() && report.problems.is_empty() {
+            writeln!(out, "No tools matched {query:?}.")?;
+        }
         let connector_width = report
             .results
             .iter()
@@ -355,9 +378,9 @@ fn write_report(report: &Report<'_>, json: bool) -> io::Result<()> {
         }
         for problem in &report.problems {
             let label = problem.connector.as_deref().unwrap_or("Search");
-            writeln!(out, "  {}: {}", one_line(label), one_line(&problem.reason))?;
+            writeln!(out, "  {}: {}", one_line(label), problem.reason)?;
             if let Some(seconds) = problem.cached_age_seconds {
-                let freshness = if seconds >= 86_400 {
+                let freshness = if problem.stale_cache {
                     "stale cached"
                 } else {
                     "cached"

@@ -1041,19 +1041,29 @@ async fn search_reports_down_and_invalid_connectors_with_live_results() {
             socket.local_addr().unwrap()
         ),
     );
-    write_connector(config.path(), "bad", "type: unknown\n");
+    write_connector(
+        config.path(),
+        "bad",
+        &format!(
+            "type: mcp\nurl: http://localhost/mcp\nheaders:\n  Authorization: Bearer {TOKEN}\nextra: true\n"
+        ),
+    );
     let output = run(&config, &["search", "echo"], None, 0).await;
+    assert_no_token(&output);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(
         text.contains("Echo a message.\n\nConnector problems\n"),
         "{text}"
     );
     assert!(text.contains("bad: invalid connector file"), "{text}");
+    assert!(text.contains("unknown field"), "{text}");
+    assert!(text.contains("extra"), "{text}");
     assert!(text.contains("offline: could not connect"), "{text}");
     assert_eq!(text.matches("Tools could not be searched.").count(), 2);
 
     fs::remove_file(config.path().join("connectors/test.yml")).unwrap();
     let output = run(&config, &["search", "echo", "--json"], None, 4).await;
+    assert_no_token(&output);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["results"], json!([]));
     let problems = report["problems"].as_array().unwrap();
@@ -1067,6 +1077,37 @@ async fn search_reports_down_and_invalid_connectors_with_live_results() {
         assert!(fix.starts_with("Stop and ask the user"));
         assert!(fix.contains(&format!("mfleet connector show {name}")));
     }
+}
+
+#[tokio::test]
+async fn search_reports_rejected_credentials_on_stdout() {
+    for (token, status) in [("wrong-token", 401), ("forbidden", 403)] {
+        let config = serve_with_auth().await;
+        add_to_connector(
+            &config,
+            &format!("headers:\n  Authorization: Bearer {token}\n"),
+        );
+        let output = run(&config, &["search", "echo", "--json"], None, 4).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains(token), "{stdout}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["results"], json!([]));
+        let problem = &report["problems"][0];
+        assert_eq!(problem["connector"], "test");
+        assert_eq!(problem["tools_searched"], false);
+        let reason = problem["reason"].as_str().unwrap();
+        assert!(reason.contains(&format!("HTTP {status}")), "{reason}");
+        assert!(reason.contains("token may be wrong or expired"), "{reason}");
+        let fix = problem["fix"].as_str().unwrap();
+        assert!(fix.contains("update the connector credentials"), "{fix}");
+    }
+}
+
+#[tokio::test]
+async fn search_reports_when_no_tools_match() {
+    let config = serve().await;
+    let output = run(&config, &["search", "nonexistent tool"], None, 0).await;
+    assert_eq!(output.stdout, b"No tools matched \"nonexistent tool\".\n");
 }
 
 #[tokio::test]

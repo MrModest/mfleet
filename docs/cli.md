@@ -122,7 +122,7 @@ Access tokens, refresh tokens, and a client secret are redacted from output like
 
 ## Search connector tools
 
-Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other tools rank by the number of query words matched, with extra weight for name matches and rarer words. Each result shows the connector, tool name, and first line of the description. `--limit N` defaults to 10 and limits matches only.
+Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other matches give more weight to rarer words, words in names, and complete words. Prefixes of at least three characters can match, so `issue` also finds `list_issues`. Search ignores common words such as `a` and `the` when scoring. Each result shows the connector, tool name, and first line of the description. `--limit N` defaults to 10 and limits matches only.
 
 Tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. A change to the resolved URL or configured headers invalidates the entry. The cache stores redacted tool names and descriptions and an endpoint fingerprint. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools.
 

@@ -263,29 +263,33 @@ pub fn scan_names(directory: &Path) -> Result<Vec<Result<String>>> {
 
     let mut names = Vec::new();
     for entry in entries {
-        let name = (|| {
-            let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
-            let path = entry.path();
-            if path.extension() != Some(OsStr::new("yml")) {
-                return Ok(None);
-            }
-            if entry
-                .file_type()
-                .with_context(|| format!("reading {}", path.display()))?
-                .is_dir()
-            {
-                return Ok(None);
-            }
-            let name = path.file_stem().and_then(OsStr::to_str).with_context(|| {
-                format!("connector filename is not valid UTF-8: {}", path.display())
-            })?;
-            Ok(Some(name.to_owned()))
-        })();
-        if let Some(name) = name.transpose() {
-            names.push(name);
+        match entry_name(entry, directory) {
+            Ok(Some(name)) => names.push(Ok(name)),
+            Ok(None) => {}
+            Err(error) => names.push(Err(error)),
         }
     }
     Ok(names)
+}
+
+fn entry_name(entry: io::Result<fs::DirEntry>, directory: &Path) -> Result<Option<String>> {
+    let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
+    let path = entry.path();
+    if path.extension() != Some(OsStr::new("yml")) {
+        return Ok(None);
+    }
+    if entry
+        .file_type()
+        .with_context(|| format!("reading {}", path.display()))?
+        .is_dir()
+    {
+        return Ok(None);
+    }
+    let name = path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .with_context(|| format!("connector filename is not valid UTF-8: {}", path.display()))?;
+    Ok(Some(name.to_owned()))
 }
 
 fn parse(path: PathBuf, data: &str) -> Result<Connector> {
@@ -302,12 +306,14 @@ fn parse(path: PathBuf, data: &str) -> Result<Connector> {
 type Parsed = (Template, BTreeMap<String, Template>, Option<OAuth>);
 
 fn parse_file(data: &str) -> Result<Parsed> {
+    // YAML snippets may include credentials on lines next to the error.
+    let options = serde_saphyr::options! { with_snippet: false, emit_comments: false };
     let ConnectorFile {
         kind: ConnectorType::Mcp,
         url,
         headers,
         auth,
-    } = serde_saphyr::from_str(data)?;
+    } = serde_saphyr::from_str_with_options(data, options)?;
     let url = Template::parse(&url).context("invalid URL")?;
     // Without references the URL can be checked now, before any network use.
     if let Some(literal) = url.as_literal() {
@@ -508,7 +514,7 @@ mod tests {
             ("headers:\n  Bad Name: x\n", "invalid header name"),
             ("headers:\n  X: ${var:x}\n", "unknown reference namespace"),
             ("headers:\n  X: a\n  x: b\n", "set twice"),
-            ("headers: [x]\n", "headers"),
+            ("headers: [x]\n", "expected mapping start at line 3"),
         ] {
             let error = parse(FILE.into(), &format!("{VALID}{data}")).unwrap_err();
             let message = format!("{error:#}");
@@ -612,9 +618,12 @@ mod tests {
                 "auth: oauth\nheaders:\n  authorization: Bearer x\n",
                 "cannot be used together",
             ),
-            ("auth: basic\n", "auth"),
-            ("auth:\n  oauth:\n    client_secret: x\n", "auth"),
-            ("auth:\n  oauth:\n    client_id: a\n    extra: b\n", "auth"),
+            ("auth: basic\n", "AuthFile"),
+            ("auth:\n  oauth:\n    client_secret: x\n", "AuthFile"),
+            (
+                "auth:\n  oauth:\n    client_id: a\n    extra: b\n",
+                "AuthFile",
+            ),
             (
                 "auth:\n  oauth:\n    client_id: a\n    client_secret: ${var:x}\n",
                 "unknown reference namespace",

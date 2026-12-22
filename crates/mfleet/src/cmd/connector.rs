@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use mfleet_connectors::{
     Connector, Endpoint,
-    cache::ToolCache,
+    cache::{ToolCache, ToolSummary},
     mcp::{CallToolResult, ContentBlock, JsonObject, McpClient, Tool},
     oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
@@ -243,9 +243,11 @@ impl Target {
     }
 
     fn cache_tools(&self, tools: &[Tool]) {
-        if let Some(dir) = mfleet_config::cache_dir()
-            && let Err(error) = self.tool_cache(&dir).write(tools, SystemTime::now())
-        {
+        let Some(dir) = mfleet_config::cache_dir() else {
+            return;
+        };
+        let summaries: Vec<_> = tools.iter().map(ToolSummary::from).collect();
+        if let Err(error) = self.tool_cache(&dir).write(&summaries, SystemTime::now()) {
             eprintln!("warning: connector {:?}: {error:#}", self.name);
         }
     }

@@ -28,12 +28,46 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
     words
 }
 
+pub(super) fn is_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "and"
+            | "as"
+            | "at"
+            | "by"
+            | "for"
+            | "from"
+            | "in"
+            | "is"
+            | "of"
+            | "on"
+            | "or"
+            | "the"
+            | "to"
+            | "with"
+    )
+}
+
+fn match_weight(term: &String, words: &[String]) -> f64 {
+    if words.contains(term) {
+        1.0
+    } else if term.chars().nth(2).is_some()
+        && words.iter().any(|word| {
+            word.starts_with(term) || (term.starts_with(word) && word.chars().nth(2).is_some())
+        })
+    {
+        0.75
+    } else {
+        0.0
+    }
+}
+
 struct Candidate<'a> {
     connector: &'a str,
     tool: &'a ToolSummary,
     exact: bool,
-    covered: usize,
-    weights: Vec<u8>,
+    weights: Vec<f64>,
     score: f64,
 }
 
@@ -52,29 +86,26 @@ pub(super) fn rank<'a>(
         for tool in tools {
             let name = tokenize(&tool.name);
             let description = tokenize(tool.description.as_deref().unwrap_or_default());
-            let mut covered = 0;
-            let weights = terms
+            // A shorter name is a closer match, and name hits outweigh description hits.
+            let name_weight = 2.0 + 1.0 / name.len().max(1) as f64;
+            let weights: Vec<_> = terms
                 .iter()
                 .zip(&mut frequency)
                 .map(|(term, frequency)| {
-                    let weight = if name.contains(term) {
-                        3
-                    } else {
-                        u8::from(description.contains(term))
-                    };
-                    if weight > 0 {
+                    let weight = (name_weight * match_weight(term, &name))
+                        .max(match_weight(term, &description));
+                    if weight > 0.0 {
                         *frequency += 1;
-                        covered += 1;
                     }
                     weight
                 })
                 .collect();
-            if covered > 0 {
+            let exact = tool.name.to_lowercase() == query;
+            if exact || weights.iter().any(|&weight| weight > 0.0) {
                 candidates.push(Candidate {
                     connector,
                     tool,
-                    exact: tool.name.to_lowercase() == query,
-                    covered,
+                    exact,
                     weights,
                     score: 0.0,
                 });
@@ -93,14 +124,13 @@ pub(super) fn rank<'a>(
             .weights
             .iter()
             .zip(&rarity)
-            .map(|(&weight, rarity)| f64::from(weight) * rarity)
+            .map(|(weight, rarity)| weight * rarity)
             .sum();
     }
 
     candidates.sort_unstable_by(|a, b| {
         b.exact
             .cmp(&a.exact)
-            .then_with(|| b.covered.cmp(&a.covered))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.connector.cmp(b.connector))
             .then_with(|| a.tool.name.cmp(&b.tool.name))
@@ -128,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn ranks_exact_names_then_coverage_then_name_weight() {
+    fn ranks_exact_names_then_weighted_matches() {
         let catalogs = [(
             "connector".into(),
             [
@@ -153,8 +183,8 @@ mod tests {
             .map(|(_, tool)| tool.name.as_str())
             .collect();
         assert_eq!(
-            &names[..3],
-            ["fetch-window-details", "fetchWindow", "catalog"]
+            &names[..4],
+            ["fetch-window-details", "fetchWindow", "fetch", "window"]
         );
         assert_eq!(names.len(), 5);
         assert_eq!(
@@ -163,5 +193,80 @@ mod tests {
                 .name,
             "window"
         );
+    }
+
+    #[test]
+    fn ranks_natural_language_queries_and_issue_variants() {
+        let catalogs = [(
+            "github".into(),
+            [
+                ("open_pull_request", "Open a PR."),
+                ("update_repository", "Update a repository."),
+                ("get_repository", "Get a repository."),
+                ("add_issue_comment", "Add a comment to an issue."),
+                ("update_issue", "Update an existing issue."),
+                ("get_issue", "Get an issue."),
+                ("create_issue", "Create a new issue."),
+                ("list_issues", "List issues for the repository."),
+                ("search_issues", "Search open issues."),
+            ]
+            .into_iter()
+            .map(|(name, description)| ToolSummary {
+                name: name.into(),
+                description: Some(description.into()),
+            })
+            .collect(),
+        )];
+        let names = |query| {
+            let terms = tokenize(query)
+                .into_iter()
+                .filter(|word| !is_stopword(word))
+                .collect();
+            rank(query, &terms, &catalogs, 10)
+                .into_iter()
+                .map(|(_, tool)| tool.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("open a PR"), ["open_pull_request", "search_issues"]);
+        assert_eq!(names("add a comment to an issue")[0], "add_issue_comment");
+        let singular = names("issue");
+        assert!(singular.starts_with(&["create_issue", "get_issue"]));
+        assert!(singular.contains(&"list_issues"));
+        assert!(singular.contains(&"search_issues"));
+        let plural = names("issues");
+        assert!(plural.starts_with(&["list_issues", "search_issues"]));
+        assert!(plural.contains(&"create_issue"));
+        assert_eq!(names("issu").len(), singular.len());
+        assert!(names("is").is_empty());
+    }
+
+    #[test]
+    fn a_rare_term_can_outweigh_two_common_terms() {
+        let catalogs = [(
+            "github".into(),
+            [
+                "find_repository",
+                "get_repository",
+                "list_repository",
+                "search_repository",
+                "show_repository",
+                "update_repository",
+                "create_repository",
+                "read_repository",
+            ]
+            .into_iter()
+            .map(|name| ToolSummary {
+                name: name.into(),
+                description: Some("Open a repository.".into()),
+            })
+            .chain([ToolSummary {
+                name: "fork".into(),
+                description: None,
+            }])
+            .collect(),
+        )];
+        let query = "fork open repository";
+        let terms = tokenize(query).into_iter().collect();
+        assert_eq!(rank(query, &terms, &catalogs, 1)[0].1.name, "fork");
     }
 }
