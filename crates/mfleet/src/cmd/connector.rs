@@ -13,9 +13,9 @@ use clap::{CommandFactory, Subcommand};
 use serde_json::Value;
 
 use mfleet_connectors::{
-    Connector, Endpoint,
+    Connector, Endpoint, Transport,
     cache::{ToolCache, ToolSummary},
-    mcp::{CallToolResult, ContentBlock, JsonObject, McpClient, Tool},
+    mcp::{CallToolResult, ContentBlock, JsonObject, McpClient, MissingCommand, Tool},
     oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
 use mfleet_secrets::Secrets;
@@ -23,8 +23,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::mpsc,
-    time::timeout,
+    time::{Instant, timeout},
 };
+
+use tokio_util::sync::CancellationToken;
 
 use super::{CliResult, Failure, ResultExt};
 
@@ -89,10 +91,10 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             limit,
             refresh,
             json,
-        } => run_network(search::run(&query, limit, refresh, json)),
+        } => run_interruptible(|interrupt| search::run(&query, limit, refresh, json, interrupt)),
         Command::Show { name } => {
             let mut target = load(&name)?;
-            run_network(show(&mut target))
+            target.run(show)
         }
         Command::Login { name } => {
             let target = load(&name)?;
@@ -117,7 +119,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             ..
         } => {
             let mut target = load(&name)?;
-            run_network(help_for_tool(&mut target, &tool))
+            target.run(async |target, interrupt| help_for_tool(target, &tool, interrupt).await)
         }
         Command::Call { help: true, .. } => {
             let mut cli = crate::Cli::command();
@@ -138,7 +140,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
         } => {
             let args = parse_payload(payload).code(Failure::Usage)?;
             let mut target = load(&name)?;
-            run_network(call(&mut target, tool, args, json))
+            target.run(async |target, interrupt| call(target, tool, args, json, interrupt).await)
         }
         Command::Call { .. } => Err((
             Failure::Usage,
@@ -173,9 +175,13 @@ fn tokens(target: &Target) -> CliResult<&TokenStore> {
         (
             Failure::Config,
             anyhow!(
-                "connector {:?} does not use OAuth; add `auth: oauth` to {}",
+                "connector {:?} does not use OAuth{}",
                 target.name,
-                target.connector.path.display()
+                if target.is_stdio() {
+                    String::new()
+                } else {
+                    format!("; add `auth: oauth` to {}", target.connector.path.display())
+                }
             ),
         )
     })
@@ -184,18 +190,24 @@ fn tokens(target: &Target) -> CliResult<&TokenStore> {
 /// Opens the token store, checking first that tokens can be encrypted.
 fn open_tokens(config_dir: &Path, name: &str, url: &url::Url) -> Result<TokenStore> {
     let recipients = mfleet_secrets::age_recipients(config_dir)?;
-    let state_dir = mfleet_config::state_dir()
-        .context("could not resolve the state directory; set MFLEET_STATE_DIR")?;
+    let state_dir = state_dir()?;
     Ok(TokenStore::new(&state_dir, name, url, recipients))
 }
 
-/// Exit 5 with a login hint when the connector needs a login, else exit 4.
+fn state_dir() -> Result<PathBuf> {
+    mfleet_config::state_dir()
+        .context("could not resolve the state directory; set MFLEET_STATE_DIR")
+}
+
+/// Maps connector errors to exit codes and adds the login hint when needed.
 fn network_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Error) {
     if error.downcast_ref::<LoginRequired>().is_some() {
         (
             Failure::Login,
             anyhow!("connector {name:?} needs authorization\n  run: mfleet connector login {name}"),
         )
+    } else if error.downcast_ref::<MissingCommand>().is_some() {
+        (Failure::Config, error)
     } else {
         (Failure::Connection, error)
     }
@@ -228,9 +240,11 @@ fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Op
     let endpoint = connector
         .resolve(|key| secrets.get(key))
         .code(Failure::Config)?;
-    let tokens = match connector.auth {
-        Some(_) => Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?),
-        None => None,
+    let tokens = match (&connector.transport, &endpoint) {
+        (Transport::Http(http), Endpoint::Http(endpoint)) if http.auth.is_some() => {
+            Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?)
+        }
+        _ => None,
     };
     let cache = mfleet_config::cache_dir().map(|dir| ToolCache::new(&dir, name, &endpoint));
     Ok(Some(Target {
@@ -243,6 +257,21 @@ fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Op
 }
 
 impl Target {
+    fn run(
+        &mut self,
+        operation: impl AsyncFnOnce(&mut Self, CancellationToken) -> CliResult<ExitCode>,
+    ) -> CliResult<ExitCode> {
+        if self.is_stdio() {
+            run_interruptible(|interrupt| operation(self, interrupt))
+        } else {
+            run_network(operation(self, CancellationToken::new()))
+        }
+    }
+
+    fn is_stdio(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Stdio(_))
+    }
+
     fn cache_tools(&self, tools: &[Tool]) {
         let Some(cache) = &self.cache else {
             return;
@@ -263,17 +292,51 @@ fn run_network<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T>
     runtime.block_on(operation)
 }
 
-/// McpClient redacts secret values, OAuth tokens included, from its errors
-/// and replies, so what this command prints is safe for agents to read.
-async fn connect(target: &mut Target) -> CliResult<McpClient> {
-    if let Some(tokens) = &target.tokens {
-        oauth::authorize(&mut target.endpoint, tokens)
-            .await
-            .map_err(|error| network_failure(&target.name, error))?;
-    }
-    McpClient::connect(&target.endpoint)
-        .await
-        .map_err(|error| network_failure(&target.name, error))
+fn run_interruptible<F: Future<Output = CliResult<ExitCode>>>(
+    operation: impl FnOnce(CancellationToken) -> F,
+) -> CliResult<ExitCode> {
+    run_network(async {
+        let interrupt = CancellationToken::new();
+        let operation = operation(interrupt.clone());
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("could not listen for Ctrl-C").code(Failure::Operation)?;
+                interrupt.cancel();
+                // Let stdio sessions close and reap their children before the runtime exits.
+                let _ = operation.await;
+                Ok(ExitCode::from(130))
+            }
+            result = &mut operation => result,
+        }
+    })
+}
+
+/// McpClient redacts secret values, OAuth tokens included, from errors and replies.
+async fn connect(
+    target: &mut Target,
+    interrupt: CancellationToken,
+    deadline: Option<Instant>,
+) -> CliResult<McpClient> {
+    let result = match &mut target.endpoint {
+        Endpoint::Http(endpoint) => {
+            if let Some(tokens) = &target.tokens {
+                oauth::authorize(endpoint, tokens)
+                    .await
+                    .map_err(|error| network_failure(&target.name, error))?;
+            }
+            McpClient::connect(endpoint).await
+        }
+        Endpoint::Stdio(endpoint) => {
+            let path = state_dir()
+                .code(Failure::Config)?
+                .join("logs")
+                .join(format!("{}.log", target.name));
+            McpClient::connect_stdio(endpoint, &path, interrupt, deadline).await
+        }
+    };
+    result.map_err(|error| network_failure(&target.name, error))
 }
 
 fn parse_payload(mut payload: String) -> Result<JsonObject> {
@@ -290,20 +353,38 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
     Ok(object)
 }
 
-async fn show(target: &mut Target) -> CliResult<ExitCode> {
+async fn show(target: &mut Target, interrupt: CancellationToken) -> CliResult<ExitCode> {
     let connector = &target.connector;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", connector.path.display()).code(Failure::Operation)?;
     writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
     // Templates print as written, so resolved secrets never reach stdout.
-    writeln!(stdout, "URL: {}", connector.url).code(Failure::Operation)?;
-    if !connector.headers.is_empty() {
-        writeln!(stdout, "Headers:").code(Failure::Operation)?;
-        for (name, value) in &connector.headers {
-            writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
+    match (&connector.transport, &target.endpoint) {
+        (Transport::Http(http), Endpoint::Http(_)) => {
+            writeln!(stdout, "URL: {}", http.url).code(Failure::Operation)?;
+            if !http.headers.is_empty() {
+                writeln!(stdout, "Headers:").code(Failure::Operation)?;
+                for (name, value) in &http.headers {
+                    writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
+                }
+            }
         }
+        (Transport::Stdio(stdio), Endpoint::Stdio(endpoint)) => {
+            writeln!(stdout, "Command: {:?}", stdio.command).code(Failure::Operation)?;
+            writeln!(stdout, "Args: {:?}", stdio.args).code(Failure::Operation)?;
+            writeln!(stdout, "Cwd: {}", endpoint.cwd.display()).code(Failure::Operation)?;
+            if !stdio.env.is_empty() {
+                writeln!(stdout, "Env:").code(Failure::Operation)?;
+                for (name, value) in &stdio.env {
+                    writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
+                }
+            }
+        }
+        _ => unreachable!("a resolved connector uses the configured transport"),
     }
-    if let (Some(auth), Some(tokens)) = (&connector.auth, &target.tokens) {
+    if let Transport::Http(http) = &connector.transport
+        && let (Some(auth), Some(tokens)) = (&http.auth, &target.tokens)
+    {
         writeln!(stdout, "Auth: oauth").code(Failure::Operation)?;
         if let Some(client_id) = &auth.client_id {
             writeln!(stdout, "  Client ID: {client_id}").code(Failure::Operation)?;
@@ -328,18 +409,26 @@ async fn show(target: &mut Target) -> CliResult<ExitCode> {
     }
     stdout.flush().code(Failure::Operation)?;
     drop(stdout);
-    let client = connect(target).await;
+    let client = connect(target, interrupt, None).await;
     let mut stdout = io::stdout().lock();
-    writeln!(
+    let reachable = writeln!(
         stdout,
         "Reachable: {}",
         if client.is_ok() { "yes" } else { "no" }
-    )
-    .code(Failure::Operation)?;
+    );
+    if let Err(error) = reachable {
+        // Even a broken stdout must let the child shut down.
+        if let Ok(client) = client {
+            let _ = client.finish(Ok(())).await;
+        }
+        return Err((Failure::Operation, error.into()));
+    }
     let client = client?;
     let tools = client.list_tools().await;
-    client.close().await;
-    let tools = tools.map_err(|error| network_failure(&target.name, error))?;
+    let tools = client
+        .finish(tools)
+        .await
+        .map_err(|error| network_failure(&target.name, error))?;
     target.cache_tools(&tools);
 
     writeln!(stdout, "Tools:").code(Failure::Operation)?;
@@ -358,11 +447,17 @@ async fn show(target: &mut Target) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn help_for_tool(target: &mut Target, name: &str) -> CliResult<ExitCode> {
-    let client = connect(target).await?;
+async fn help_for_tool(
+    target: &mut Target,
+    name: &str,
+    interrupt: CancellationToken,
+) -> CliResult<ExitCode> {
+    let client = connect(target, interrupt, None).await?;
     let tools = client.list_tools().await;
-    client.close().await;
-    let tools = tools.map_err(|error| network_failure(&target.name, error))?;
+    let tools = client
+        .finish(tools)
+        .await
+        .map_err(|error| network_failure(&target.name, error))?;
     target.cache_tools(&tools);
     let tool = tools
         .into_iter()
@@ -386,11 +481,14 @@ async fn call(
     tool: String,
     args: JsonObject,
     json: bool,
+    interrupt: CancellationToken,
 ) -> CliResult<ExitCode> {
-    let client = connect(target).await?;
+    let client = connect(target, interrupt, None).await?;
     let result = client.call_tool(tool, args).await;
-    client.close().await;
-    let result = result.map_err(|error| network_failure(&target.name, error))?;
+    let result = client
+        .finish(result)
+        .await
+        .map_err(|error| network_failure(&target.name, error))?;
     write_result(&result, json).code(Failure::Operation)?;
     Ok(if result.is_error == Some(true) {
         ExitCode::FAILURE
@@ -456,9 +554,14 @@ async fn login(target: &Target) -> CliResult<ExitCode> {
     let port = listener.local_addr().code(Failure::Operation)?.port();
     let redirect_uri =
         url::Url::parse(&format!("http://127.0.0.1:{port}/callback")).code(Failure::Operation)?;
-    let login = Login::start(&target.endpoint, tokens, redirect_uri)
+    let (Transport::Http(http), Endpoint::Http(endpoint)) =
+        (&target.connector.transport, &target.endpoint)
+    else {
+        unreachable!("only HTTP connectors have a token store");
+    };
+    let login = Login::start(endpoint, tokens, redirect_uri)
         .await
-        .with_context(|| format!("could not start the login to {}", target.connector.url))
+        .with_context(|| format!("could not start the login to {}", http.url))
         .code(Failure::Connection)?;
 
     eprintln!(

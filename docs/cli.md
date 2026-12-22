@@ -50,26 +50,48 @@ headers:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `type` | yes | Only `mcp`, an MCP server over streamable HTTP. |
-| `url` | yes | HTTP or HTTPS URL of the server. It must not contain a username or password. |
-| `headers` | no | HTTP headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
-| `auth` | no | `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header, and the `url` must then use HTTPS (plain HTTP only to `localhost` or a loopback address) and contain no references. |
+| `type` | yes | Set to `mcp`. |
+| `url` | HTTP only | Streamable HTTP server URL. Use HTTP or HTTPS without a username or password. |
+| `command` | stdio only | Executable name on `PATH` or path to the executable. |
+| `args` | no | Stdio only. A list of arguments passed directly to the executable. |
+| `cwd` | no | Stdio only. Working directory, which defaults to the directory you run mfleet from. |
+| `env` | no | Stdio only. A map of names and values that adds to or overrides the inherited environment. |
+| `headers` | no | HTTP only. Headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
+| `auth` | no | HTTP only. Set to `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header, and the `url` must then use HTTPS (plain HTTP only to `localhost` or a loopback address) and contain no references. |
 
 `connector show` prints `url` and `headers` as written, with references unresolved. For an OAuth client secret it prints only `configured`.
 
+### Stdio connectors
+
+Set exactly one of `url` and `command` in each connector file. A stdio connector starts a local process for `call`, `show`, and each search that fetches its tool list. mfleet closes the process's stdin when the request ends and stops the process if it does not exit on its own.
+
+```yaml
+# connectors/gitnexus.yml
+type: mcp
+command: gitnexus
+args: [mcp]
+cwd: /some/fixed/dir
+env:
+  SOME_API_KEY: "${secret:gitnexus.key}"
+```
+
+`connector show` prints the command, arguments, working directory, and environment entries, with references left unresolved. For stdio, references are allowed only in `env` values.
+
+Server stderr goes to `<state dir>/logs/<connector>.log` with resolved secrets redacted. See [Token file](#token-file) for how mfleet finds the state directory. Each run adds a header with the Unix timestamp, process ID if available, and command. At about 1 MiB, mfleet rotates the log to `<connector>.log.1` and keeps one previous file. A placeholder marks stderr lines longer than 16 KiB. A failed request includes the log path and recent stderr lines when available.
+
 ### References
 
-`url` and every value under `headers` may contain references of the form `${<namespace>:<key>}`. The namespace says where the value comes from. Only `secret` exists so far:
+`url` and values under `headers` or `env` may contain references of the form `${<namespace>:<key>}`. The namespace says where the value comes from. Only `secret` exists so far:
 
 | Reference | Value |
 |---|---|
 | `${secret:github.token}` | The string at the dotted key path `github.token` in `<config dir>/secrets.sops.yml` |
 
-An unknown namespace, such as `${var:domain}`, makes the connector file invalid. Header names and `type` never contain references.
+An unknown namespace in a template, such as `${var:domain}`, makes the connector file invalid. Header names and `type` never contain references.
 
 To write a literal `$`, double it: `$${` produces `${`. A `$` that is not followed by `$` or `{` stays as it is.
 
-A secret inserted into `url` is percent-encoded: every character except letters, digits, and `-._~` becomes `%XX`. A token can therefore go into a path segment or a query value, as in `https://ha.example.com/mcp?token=${secret:ha.token}`, without its `/`, `?`, `&`, `#`, or `+` changing the URL's structure. It also means a secret cannot hold a whole URL. Header values are inserted as they are.
+A secret inserted into `url` is percent-encoded: every character except letters, digits, and `-._~` becomes `%XX`. A token can therefore go into a path segment or a query value, as in `https://ha.example.com/mcp?token=${secret:ha.token}`, without its `/`, `?`, `&`, `#`, or `+` changing the URL's structure. It also means a secret cannot hold a whole URL. Header and environment values are inserted as they are.
 
 Two more rules keep a secret from changing which server or path the URL names, and breaking either is a config error:
 
@@ -124,9 +146,9 @@ Access tokens, refresh tokens, and a client secret are redacted from output like
 
 Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other matches give more weight to rarer words, words in names, and complete words. Prefixes of at least three characters can match, so `issue` also finds `list_issues`. Search ignores common words such as `a` and `the` when scoring. Each result shows the connector, tool name, and the first sentence of the description, cut to 120 characters with `…` if longer; `--json` has the first line of the description uncut. `connector show` and `connector call <name> <tool> --help` print the whole description. `--limit N` defaults to 10 and limits matches only.
 
-Tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. A change to the resolved URL or configured headers invalidates the entry. An OAuth access token is not part of the key, so a token refresh does not invalidate it. The cache stores redacted tool names and descriptions and an endpoint fingerprint, never a token. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools, for OAuth connectors too.
+Tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. A change to the resolved URL or configured headers invalidates the entry. For stdio, the command, arguments, working directory, and environment variable names make up the cache key. Environment values and OAuth access tokens are excluded. The cache stores redacted tool names and descriptions and an endpoint fingerprint, never a token. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools, for OAuth connectors too.
 
-A connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message.
+An HTTP connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message.
 
 If a refresh fails, search lists the problem after the matches on stdout. It reports the age of any cached list it used and explicitly says when a connector had no tools it could search. With `--json`, stdout is an object containing `results` and `problems` arrays. Each result has `connector`, `tool`, and `description`. Each problem has `kind`, `connector` (null for a directory-wide problem), `reason`, `fix`, `tools_searched`, and `cached_age_seconds` (null when no cached list was used). `kind` is `login_required`, `unreachable`, `config`, or `cache`.
 
@@ -147,6 +169,8 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 0 | Success |
 | 1 | The tool or operation ran and reported an error (for example an MCP result with `isError: true`) |
 | 2 | Usage error: bad arguments or an invalid payload |
-| 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), or a secret that cannot be read. The last covers a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
+| 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), a stdio executable that cannot be found, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
 | 4 | Connector unreachable, an MCP protocol failure, or an OAuth token refresh that failed for a reason other than a rejected refresh token. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
 | 5 | Authorization required: an OAuth connector has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. The message says to run `mfleet connector login <name>`. `connector search` exits 5 only when no tool list could be searched and a connector needs a login; the problem on stdout gives the same command |
+
+Ctrl-C exits 130 after shutting down active stdio connectors.

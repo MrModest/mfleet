@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, error::Error as _, time::Duration};
+use std::{cmp::Reverse, error::Error as _, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::{
@@ -12,10 +12,13 @@ use rmcp::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::{Endpoint, oauth::LoginRequired};
+use crate::{HttpEndpoint, StdioEndpoint, oauth::LoginRequired, stdio::StdioSession};
+
+pub use crate::stdio::MissingCommand;
 
 pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 
@@ -29,12 +32,13 @@ pub struct McpClient {
     service: RunningService<RoleClient, ()>,
     redactor: Redactor,
     oauth: bool,
+    stdio: Option<StdioSession>,
 }
 
 impl McpClient {
     /// Connects to the endpoint. Errors read `could not connect to <URL>: <cause>`,
     /// where the URL has no credentials, query or fragment.
-    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+    pub async fn connect(endpoint: &HttpEndpoint) -> Result<Self> {
         let redactor = Redactor::new(&endpoint.secrets);
         let oauth = endpoint.oauth.is_some();
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.as_str())
@@ -67,7 +71,63 @@ impl McpClient {
             service,
             redactor,
             oauth,
+            stdio: None,
         })
+    }
+
+    pub async fn connect_stdio(
+        endpoint: &StdioEndpoint,
+        log_path: &Path,
+        interrupt: CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        if interrupt.is_cancelled() {
+            return Err(anyhow!("interrupted"));
+        }
+        let redactor = Redactor::new(&endpoint.secrets);
+        let (transport, stdio) =
+            StdioSession::spawn(endpoint, log_path, interrupt, deadline, &redactor).await?;
+        let service = tokio::select! {
+            _ = stdio.interrupt.cancelled() => Err(anyhow!("interrupted")),
+            result = timeout_at(stdio.deadline(DISCOVERY_TIMEOUT), ().serve(transport)) => {
+                match result {
+                    Ok(result) => result.map_err(anyhow::Error::from),
+                    Err(_) => Err(anyhow!("timed out initializing MCP")),
+                }
+            }
+        };
+        match service {
+            Ok(service) => Ok(Self {
+                service,
+                redactor,
+                oauth: false,
+                stdio: Some(stdio),
+            }),
+            Err(error) => {
+                let error = error.context(format!("could not initialize {:?}", endpoint.command));
+                stdio.finish(Err(redactor.error(error))).await
+            }
+        }
+    }
+
+    async fn request<T>(
+        &self,
+        duration: Duration,
+        request: impl std::future::Future<Output = Result<T, ServiceError>>,
+        failure: &'static str,
+        elapsed: &'static str,
+    ) -> Result<T> {
+        let result = if let Some(stdio) = &self.stdio {
+            tokio::select! {
+                _ = stdio.interrupt.cancelled() => return Err(anyhow!("interrupted")),
+                result = timeout_at(stdio.deadline(duration), request) => result,
+            }
+        } else {
+            timeout(duration, request).await
+        };
+        result
+            .context(elapsed)?
+            .map_err(|error| self.service_error(error, failure))
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
@@ -79,28 +139,49 @@ impl McpClient {
         {
             return Ok(Vec::new());
         }
-        let tools = timeout(DISCOVERY_TIMEOUT, self.service.list_all_tools())
-            .await
-            .context("timed out listing MCP tools")?
-            .map_err(|error| self.service_error(error, "could not list MCP tools"))?;
+        let tools = self
+            .request(
+                DISCOVERY_TIMEOUT,
+                self.service.list_all_tools(),
+                "could not list MCP tools",
+                "timed out listing MCP tools",
+            )
+            .await?;
         self.redactor.scrub(tools)
     }
 
     pub async fn call_tool(&self, name: String, args: JsonObject) -> Result<CallToolResult> {
         let request = CallToolRequestParams::new(name).with_arguments(args);
-        let result = timeout(TOOL_TIMEOUT, self.service.peer().call_tool(request))
-            .await
-            .context("timed out waiting for the MCP tool")?
-            .map_err(|error| self.service_error(error, "MCP tool request failed"))?;
+        let peer = self.service.peer();
+        let result = self
+            .request(
+                TOOL_TIMEOUT,
+                peer.call_tool(request),
+                "MCP tool request failed",
+                "timed out waiting for the MCP tool",
+            )
+            .await?;
         self.redactor.scrub(result)
     }
 
-    pub async fn close(mut self) {
-        // Give the SDK time to close the HTTP session before the runtime exits.
-        let _ = self
-            .service
-            .close_with_timeout(Duration::from_secs(2))
-            .await;
+    pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        if let Some(stdio) = self.stdio.take() {
+            let closed = self
+                .service
+                .close()
+                .await
+                .context("could not close MCP connection");
+            stdio
+                .finish(result.and_then(|value| closed.map(|_| value)))
+                .await
+        } else {
+            // Give the SDK time to close the HTTP session before the runtime exits.
+            let _ = self
+                .service
+                .close_with_timeout(Duration::from_secs(2))
+                .await;
+            result
+        }
     }
 
     fn service_error(&self, error: ServiceError, context: &'static str) -> anyhow::Error {
@@ -227,7 +308,7 @@ impl Redactor {
         }))
     }
 
-    fn redact(&self, text: String) -> String {
+    pub(crate) fn redact(&self, text: String) -> String {
         self.text(&text).unwrap_or(text)
     }
 

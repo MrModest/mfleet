@@ -9,12 +9,18 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use serde::{Serialize, Serializer};
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
 
 use mfleet_connectors::{cache::ToolSummary, oauth::LoginState};
 use mfleet_secrets::Secrets;
 
-use super::{CliResult, Failure, ResultExt, Target, config_dir, connect, load_target};
+use super::{
+    CliResult, Failure, ResultExt, Target, config_dir, connect, load_target, network_failure,
+};
 
 const PARALLEL_REFRESHES: usize = 8;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,6 +113,7 @@ pub(super) async fn run(
     limit: usize,
     refresh: bool,
     json: bool,
+    interrupt: CancellationToken,
 ) -> CliResult<ExitCode> {
     let words = ranking::tokenize(query);
     if words.is_empty() {
@@ -121,7 +128,10 @@ pub(super) async fn run(
         .collect();
 
     let mut search = Search::default();
-    gather(&mut search, refresh).await?;
+    gather(&mut search, refresh, &interrupt).await?;
+    if interrupt.is_cancelled() {
+        return Ok(ExitCode::from(130));
+    }
     search.problems.sort_by(|a, b| {
         a.connector
             .cmp(&b.connector)
@@ -151,7 +161,11 @@ pub(super) async fn run(
     Ok(code)
 }
 
-async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
+async fn gather(
+    search: &mut Search,
+    refresh: bool,
+    interrupt: &CancellationToken,
+) -> CliResult<()> {
     let dir = match config_dir() {
         Ok(dir) => dir,
         Err((kind, error)) => {
@@ -202,6 +216,9 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
     let secrets = Secrets::from_config_dir(&dir);
     let mut pending = JoinSet::new();
     for name in names {
+        if interrupt.is_cancelled() {
+            break;
+        }
         let name = match name {
             Ok(name) => name,
             Err(error) => {
@@ -237,7 +254,7 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
                 continue;
             }
         };
-        pending.spawn(refresh_tools(target, refresh));
+        pending.spawn(refresh_tools(target, refresh, interrupt.clone()));
         if pending.len() == PARALLEL_REFRESHES
             && let Some(result) = pending.join_next().await
         {
@@ -250,7 +267,11 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
     Ok(())
 }
 
-async fn refresh_tools(mut target: Target, refresh: bool) -> Completed {
+async fn refresh_tools(
+    mut target: Target,
+    refresh: bool,
+    interrupt: CancellationToken,
+) -> Completed {
     let cache = target.cache.take();
     let cached = cache
         .as_ref()
@@ -274,16 +295,31 @@ async fn refresh_tools(mut target: Target, refresh: bool) -> Completed {
         };
     }
 
-    let outcome = timeout(REFRESH_TIMEOUT, async {
-        let client = connect(&mut target).await?;
+    let deadline = Instant::now() + REFRESH_TIMEOUT;
+    let is_stdio = target.is_stdio();
+    let fetch = async {
+        let client = connect(&mut target, interrupt.clone(), Some(deadline)).await?;
         let tools = client.list_tools().await;
-        client.close().await;
-        tools.code(Failure::Connection)
-    })
-    .await
-    .context("timed out refreshing MCP tools")
-    .code(Failure::Connection)
-    .and_then(|result| result);
+        client.finish(tools).await.map_err(|error| {
+            if is_stdio {
+                network_failure(&target.name, error)
+            } else {
+                (Failure::Connection, error)
+            }
+        })
+    };
+    let outcome = if is_stdio {
+        // The client applies the deadline to discovery and then reaps the child.
+        fetch.await
+    } else {
+        tokio::select! {
+            _ = interrupt.cancelled() => Err((Failure::Connection, anyhow!("interrupted"))),
+            result = timeout_at(deadline, fetch) => {
+                result.context("timed out refreshing MCP tools").code(Failure::Connection)
+                    .and_then(|result| result)
+            }
+        }
+    };
 
     match outcome {
         Ok(tools) => {
