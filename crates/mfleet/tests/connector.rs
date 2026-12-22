@@ -42,6 +42,8 @@ use tokio::{
 };
 
 const PAYLOAD: &str = r#"{"message":"  hello\nworld  "}"#;
+const BRIEF: &str = "Short summary. A lot more detail follows in later sentences.";
+const ESSAY: &str = "Writes a very long single sentence of documentation without any full stop until much later, which is more than one result row should carry. Second sentence.";
 const MESSAGE: &str = "  hello\nworld  ";
 
 fn write_connector(config: &Path, name: &str, yaml: &str) {
@@ -114,7 +116,9 @@ impl ServerHandler for TestServer {
                 schema.clone(),
             ),
             // A server may quote a credential back; mfleet must redact it.
-            Tool::new("leak", format!("Knows {}", self.0), schema),
+            Tool::new("leak", format!("Knows {}", self.0), schema.clone()),
+            Tool::new("brief", BRIEF, schema.clone()),
+            Tool::new("essay", ESSAY, schema),
         ]))
     }
 
@@ -984,6 +988,65 @@ async fn search_lists_matches_across_connectors_and_limits_results() {
             "problems": []
         })
     );
+}
+
+#[tokio::test]
+async fn search_text_shortens_descriptions_but_json_keeps_them() {
+    let config = serve().await;
+    let output = run(&config, &["search", "brief essay"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0], "test  brief  Short summary.");
+    let (head, description) = rows[1].split_once("  Writes").unwrap();
+    assert_eq!(head, "test  essay");
+    let description = format!("Writes{description}");
+    assert_eq!(description.chars().count(), 120, "{description}");
+    assert!(
+        description.starts_with("Writes a very long single sentence") && description.ends_with('…'),
+        "{description}"
+    );
+
+    let output = run(&config, &["search", "brief essay", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let descriptions: Vec<_> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(descriptions, [BRIEF, ESSAY]);
+
+    // The full text stays one command away.
+    let output = run(&config, &["call", "test", "brief", "--help"], None, 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains(BRIEF));
+}
+
+#[tokio::test]
+async fn unreachable_connectors_read_without_rmcp_internals() {
+    let config = serve().await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    write_connector(
+        config.path(),
+        "offline",
+        &format!("type: mcp\nurl: http://{address}/mcp?token=literal-query-secret\n"),
+    );
+    let expected = format!(
+        "could not connect to http://{address}/mcp: error sending request (connection refused)"
+    );
+
+    let output = run(&config, &["show", "offline"], None, 4).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.trim_end(), format!("error: {expected}"));
+    let output = run(&config, &["call", "offline", "echo", PAYLOAD], None, 4).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&expected));
+    let output = run(&config, &["search", "echo", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["problems"][0]["reason"], expected);
+    assert_eq!(report["problems"][0]["kind"], "unreachable");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("literal-query-secret"));
 }
 
 #[tokio::test]

@@ -421,7 +421,7 @@ fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> 
                 "{:<connector_width$}  {:<tool_width$}  {}",
                 one_line(row.connector),
                 one_line(row.tool),
-                one_line(row.description),
+                summary(row.description),
             )?;
         }
         if !report.problems.is_empty() {
@@ -460,6 +460,30 @@ fn one_line(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
+const SUMMARY_WIDTH: usize = 120;
+
+/// The first sentence of a description, cut with `…` to fit one result row.
+/// `connector show` and `call --help` print the whole description.
+fn summary(description: &str) -> String {
+    let line = one_line(description.lines().next().unwrap_or_default());
+    let end = line
+        .char_indices()
+        .find(|&(index, c)| {
+            matches!(c, '.' | '!' | '?')
+                && line[index + c.len_utf8()..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        })
+        .map_or(line.len(), |(index, c)| index + c.len_utf8());
+    let sentence = line[..end].trim();
+    if sentence.chars().count() <= SUMMARY_WIDTH {
+        return sentence.into();
+    }
+    let cut: String = sentence.chars().take(SUMMARY_WIDTH - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +493,37 @@ mod tests {
         assert_eq!(shell_arg("github-main"), "github-main");
         assert_eq!(shell_arg("team's tools"), "-- 'team'\\''s tools'");
         assert_eq!(shell_arg("--help"), "-- '--help'");
+    }
+
+    #[test]
+    fn summary_keeps_the_first_sentence_only() {
+        assert_eq!(summary("Create a page. Then link it."), "Create a page.");
+        assert_eq!(summary("Is it up? Check."), "Is it up?");
+        assert_eq!(summary("No full stop"), "No full stop");
+        assert_eq!(summary("Ends with a stop."), "Ends with a stop.");
+        // A dot inside a word or number does not end the sentence.
+        assert_eq!(
+            summary("Use v1.2 or e.g.x here. More."),
+            "Use v1.2 or e.g.x here."
+        );
+        assert_eq!(summary("First line.\nSecond line."), "First line.");
+        assert_eq!(summary(""), "");
+        assert_eq!(summary("tab\there"), "tab here");
+    }
+
+    #[test]
+    fn summary_is_capped_with_an_ellipsis() {
+        let exact = "x".repeat(SUMMARY_WIDTH);
+        assert_eq!(summary(&exact), exact);
+        let long = format!("{} word", "x".repeat(SUMMARY_WIDTH));
+        let cut = summary(&long);
+        assert_eq!(cut.chars().count(), SUMMARY_WIDTH);
+        assert!(cut.ends_with("x…"), "{cut}");
+        // Multi-byte characters are cut on character boundaries, and a space
+        // before the cut does not leave a gap.
+        let wide = format!("{} {}", "é".repeat(SUMMARY_WIDTH - 2), "tail".repeat(10));
+        let cut = summary(&wide);
+        assert!(cut.ends_with("é…"), "{cut}");
+        assert_eq!(cut.chars().count(), SUMMARY_WIDTH - 1);
     }
 }

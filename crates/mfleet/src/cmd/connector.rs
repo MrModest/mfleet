@@ -273,7 +273,6 @@ async fn connect(target: &mut Target) -> CliResult<McpClient> {
     }
     McpClient::connect(&target.endpoint)
         .await
-        .with_context(|| format!("could not connect to connector {:?}", target.name))
         .map_err(|error| network_failure(&target.name, error))
 }
 
