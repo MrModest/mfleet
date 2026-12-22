@@ -16,12 +16,14 @@ Entries marked "later" aren't implemented yet.
 mfleet
 ├── connector
 │   ├── list                              configured connectors
-│   ├── show <name>                       config, where it came from, reachability, tools
+│   ├── show <name>                       config, where it came from, login state, reachability, tools
 │   ├── call <name> <tool>
 │   │   ├── --help                        description + input schema
 │   │   ├── '<json>'                      inline payload
 │   │   ├── -                             payload from stdin
 │   │   └── --json                        raw MCP result
+│   ├── login <name>                      OAuth login in the browser
+│   ├── logout <name>                     delete the stored OAuth tokens
 │   ├── add <name> …                      (later)
 │   └── remove <name>                     (later)
 ├── skill …                               (later)
@@ -47,6 +49,7 @@ headers:
 | `type` | yes | Only `mcp`, an MCP server over streamable HTTP. |
 | `url` | yes | HTTP or HTTPS URL of the server. It must not contain a username or password. |
 | `headers` | no | HTTP headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
+| `auth` | no | `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header. |
 
 `connector show` prints `url` and `headers` as written, with references unresolved.
 
@@ -81,6 +84,38 @@ github:
 
 mfleet runs `sops --decrypt` only when a command loads a connector that references a secret. A command keeps one decrypted copy, so it runs sops at most once. `connector list` never decrypts. Decrypted values stay in memory: mfleet does not write them to disk or print them. Anything it prints from the server or a library, such as tool results, tool descriptions, and error messages, has every resolved secret value, raw or URL-encoded, replaced with `[redacted]`, so an agent reading the output never sees one. A referenced key must hold a string. Keys that contain a dot cannot be referenced.
 
+## OAuth
+
+A connector with `auth: oauth` gets its access token from an OAuth login instead of a header:
+
+```yaml
+# connectors/notion.yml
+type: mcp
+url: https://mcp.notion.com/mcp
+auth: oauth
+```
+
+mfleet finds the authorization server through the MCP server's metadata and registers itself as a client there. A server that only accepts a client registered in advance takes its ID, and optionally a secret, which may be a reference:
+
+```yaml
+auth:
+  oauth:
+    client_id: my-client
+    client_secret: ${secret:notion.client_secret}
+```
+
+`mfleet connector login <name>` prints the authorization URL and opens it with `$BROWSER`, or with `xdg-open` (`open` on macOS) when `BROWSER` is unset. The authorization server redirects the browser to `http://127.0.0.1:<random port>/callback`, where mfleet receives the code and exchanges it for tokens, using PKCE. On a host without a browser, open the URL on another machine and paste the address the browser ends up on into the terminal. mfleet uses whichever arrives first and gives up after 5 minutes. `mfleet connector logout <name>` deletes the connector's tokens.
+
+Every command that contacts the server refreshes an expired access token first, without asking. When no tokens are stored, or the authorization server rejects the refresh token, the command exits with code 5 and says to run `mfleet connector login <name>`. So does a 401 from the server. `connector show` prints the login state (`logged in`, `access token expired, will refresh`, or `login required`) before it contacts the server. It never prints a token.
+
+### Token file
+
+Tokens are kept on the host that logged in, in `<state dir>/tokens.sops.yml`. The state dir is `$MFLEET_STATE_DIR`, else `$XDG_STATE_HOME/mfleet`, else `~/.local/state/mfleet`. It is separate from the config dir because the config dir may be synced across hosts, and refresh tokens that the server rotates must not be shared.
+
+The file holds the tokens, the registered client ID, and the authorization server's metadata for every OAuth connector. mfleet encrypts it with sops for the age recipients listed in the metadata of `<config dir>/secrets.sops.yml`. That file must exist and be encrypted with at least one age key, or an OAuth command fails with a config error. Plaintext tokens only pass through pipes to and from sops. mfleet writes the encrypted output to a temporary file with mode 0600 in the state dir and renames it over the old file. A lock on `tokens.sops.yml.lock` makes parallel mfleet processes refresh one at a time, so none of them loses a rotated refresh token.
+
+Access tokens, refresh tokens, and a client secret are redacted from output like any other secret.
+
 ## Output
 
 Commands print human-readable output by default. `--json` prints machine-readable output where a command supports it.
@@ -93,4 +128,5 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 1 | The tool or operation ran and reported an error (for example an MCP result with `isError: true`) |
 | 2 | Usage error: bad arguments or an invalid payload |
 | 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), or a secret that cannot be read. The last covers a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
-| 4 | Connector unreachable, or an MCP protocol failure. When the server answers HTTP 401 or 403, the message says the token may be wrong or expired |
+| 4 | Connector unreachable, an MCP protocol failure, or an OAuth token refresh that failed for a reason other than a rejected refresh token. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
+| 5 | Authorization required: an OAuth connector has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. The message says to run `mfleet connector login <name>` |
