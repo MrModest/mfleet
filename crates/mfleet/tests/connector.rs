@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{
@@ -36,6 +37,8 @@ use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpSocket},
     process::Command,
+    sync::Barrier,
+    time::timeout,
 };
 
 const PAYLOAD: &str = r#"{"message":"  hello\nworld  "}"#;
@@ -86,7 +89,7 @@ async fn run(config: &TempDir, args: &[&str], input: Option<&str>, code: i32) ->
     output
 }
 
-struct TestServer;
+struct TestServer(String);
 
 impl ServerHandler for TestServer {
     fn get_info(&self) -> ServerConfig {
@@ -111,7 +114,7 @@ impl ServerHandler for TestServer {
                 schema.clone(),
             ),
             // A server may quote a credential back; mfleet must redact it.
-            Tool::new("leak", format!("Knows {TOKEN}"), schema),
+            Tool::new("leak", format!("Knows {}", self.0), schema),
         ]))
     }
 
@@ -156,8 +159,12 @@ impl ServerHandler for TestServer {
 }
 
 fn fixture_app() -> Router {
+    fixture_app_echoing(TOKEN.into())
+}
+
+fn fixture_app_echoing(credentials: String) -> Router {
     let service = StreamableHttpService::new(
-        || Ok(TestServer),
+        move || Ok(TestServer(credentials.clone())),
         LocalSessionManager::default().into(),
         Default::default(),
     );
@@ -581,7 +588,7 @@ const TOKEN: &str = "test-token-3f9a";
 /// WWW-Authenticate challenge.
 async fn serve_with_auth() -> TempDir {
     let service = StreamableHttpService::new(
-        || Ok(TestServer),
+        || Ok(TestServer(TOKEN.into())),
         LocalSessionManager::default().into(),
         Default::default(),
     );
@@ -980,6 +987,36 @@ async fn search_lists_matches_across_connectors_and_limits_results() {
 }
 
 #[tokio::test]
+async fn search_discovers_two_connectors_concurrently() {
+    let both_started = Arc::new(Barrier::new(2));
+    let app = fixture_app().layer(middleware::from_fn(move |request: Request, next: Next| {
+        let both_started = Arc::clone(&both_started);
+        async move {
+            // Hold each initialize request until the other connector starts.
+            if request.method() == Method::POST && !request.headers().contains_key("mcp-session-id")
+            {
+                both_started.wait().await;
+            }
+            next.run(request).await
+        }
+    }));
+    let config = serve_app(app).await;
+    let yaml = fs::read_to_string(config.path().join("connectors/test.yml")).unwrap();
+    write_connector(config.path(), "other", &yaml);
+
+    let output = timeout(
+        Duration::from_secs(10),
+        run(&config, &["search", "echo"], None, 0),
+    )
+    .await
+    .expect("both connectors should initialize concurrently");
+    assert_eq!(
+        output.stdout,
+        b"other  echo  Echo a message.\ntest   echo  Echo a message.\n"
+    );
+}
+
+#[tokio::test]
 async fn search_refresh_forces_a_request_even_with_a_fresh_cache() {
     let (config, server) = spawn_app(fixture_app()).await;
     run(&config, &["show", "test"], None, 0).await;
@@ -1144,5 +1181,76 @@ async fn search_redacts_a_literal_bearer_token() {
         !fs::read_to_string(tool_cache_path(&config))
             .unwrap()
             .contains(TOKEN)
+    );
+}
+
+#[tokio::test]
+async fn search_redacts_literal_query_credentials_in_replies_errors_and_cache() {
+    let credentials = [
+        ("token", "alpha%2Fsecret", "alpha/secret"),
+        ("access_token", "bravo+secret", "bravo secret"),
+        ("api_key", "charlie%3Dsecret", "charlie=secret"),
+        ("apikey", "delta%2Bsecret", "delta+secret"),
+    ];
+    let query = credentials
+        .iter()
+        .map(|(key, raw, _)| format!("{key}={raw}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let echoed = credentials
+        .iter()
+        .flat_map(|(_, raw, decoded)| [*raw, *decoded])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let assert_redacted = |text: &[u8]| {
+        let text = std::str::from_utf8(text).unwrap();
+        for (_, raw, decoded) in credentials {
+            assert!(!text.contains(raw), "encoded credential leaked");
+            assert!(!text.contains(decoded), "decoded credential leaked");
+        }
+    };
+
+    let (config, server) = spawn_app(fixture_app_echoing(echoed)).await;
+    let yaml = fs::read_to_string(config.path().join("connectors/test.yml")).unwrap();
+    write_connector(
+        config.path(),
+        "test",
+        &format!("{}?{query}\n", yaml.trim_end()),
+    );
+
+    let output = run(&config, &["search", "leak", "--json"], None, 0).await;
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let redacted_description = format!("Knows{}", " [redacted]".repeat(8));
+    assert_eq!(report["results"][0]["description"], redacted_description);
+    let cached = fs::read(tool_cache_path(&config)).unwrap();
+    assert_redacted(&cached);
+    assert!(
+        std::str::from_utf8(&cached)
+            .unwrap()
+            .contains(&redacted_description)
+    );
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    let output = run(&config, &["search", "leak", "--refresh", "--json"], None, 0).await;
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["problems"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not connect")
+    );
+
+    let output = run(&config, &["call", "test", "echo", PAYLOAD], None, 4).await;
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+    assert!(
+        std::str::from_utf8(&output.stderr)
+            .unwrap()
+            .contains("could not connect")
     );
 }

@@ -241,6 +241,44 @@ mod tests {
     }
 
     #[test]
+    fn balances_corpus_rarity_against_name_matches() {
+        for (query, tools, expected) in [
+            (
+                "fork repository",
+                &[
+                    ("copy_project", "Fork a project."),
+                    ("open_repository", ""),
+                    ("catalog", "Repository."),
+                ][..],
+                "open_repository",
+            ),
+            (
+                "fork open repository",
+                &[
+                    ("fork", ""),
+                    ("open_repository", ""),
+                    ("catalog", "Open a repository."),
+                    ("unrelated", ""),
+                ][..],
+                "fork",
+            ),
+        ] {
+            let catalogs = [(
+                "github".into(),
+                tools
+                    .iter()
+                    .map(|&(name, description)| ToolSummary {
+                        name: name.into(),
+                        description: Some(description.into()),
+                    })
+                    .collect(),
+            )];
+            let terms = tokenize(query).into_iter().collect();
+            assert_eq!(rank(query, &terms, &catalogs, 1)[0].1.name, expected);
+        }
+    }
+
+    #[test]
     fn a_rare_term_can_outweigh_two_common_terms() {
         let catalogs = [(
             "github".into(),

@@ -149,13 +149,19 @@ mod tests {
         cache.write(&[], now).unwrap();
         assert!(
             cache
-                .read(now + TTL - Duration::from_secs(1))
+                .read(now + Duration::from_secs(86_399))
                 .unwrap()
                 .is_fresh()
         );
-        let stale = cache.read(now + TTL).unwrap();
-        assert_eq!(stale.age, TTL);
+        let stale = cache.read(now + Duration::from_secs(86_400)).unwrap();
+        assert_eq!(stale.age, Duration::from_secs(86_400));
         assert!(!stale.is_fresh());
+        assert!(
+            !cache
+                .read(now + Duration::from_secs(86_401))
+                .unwrap()
+                .is_fresh()
+        );
         assert!(cache.read(now - Duration::from_secs(1)).is_none());
     }
 

@@ -459,6 +459,19 @@ mod tests {
     }
 
     #[test]
+    fn resolves_literal_header_credentials_alongside_secret_references() {
+        let data = "type: mcp\nurl: https://example.com/${secret:tenant}/mcp\nheaders:\n  Authorization: Bearer literal-token\n";
+        let connector = parse(FILE.into(), data).unwrap();
+        let endpoint = connector.resolve(|_| Ok("resolved-secret".into())).unwrap();
+        assert!(
+            endpoint
+                .secrets
+                .iter()
+                .any(|value| value == "literal-token")
+        );
+    }
+
+    #[test]
     fn percent_encodes_secrets_in_the_url_but_not_in_headers() {
         let data = "type: mcp\nurl: https://example.com/${secret:a}/mcp?token=${secret:a}&x=1\nheaders:\n  X-Key: ${secret:a}\n";
         let connector = parse(FILE.into(), data).unwrap();

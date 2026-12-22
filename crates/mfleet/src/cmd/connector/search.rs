@@ -398,3 +398,15 @@ fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> 
 fn one_line(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fix_command_quotes_shell_characters_and_disambiguates_options() {
+        assert_eq!(shell_arg("github-main"), "github-main");
+        assert_eq!(shell_arg("team's tools"), "-- 'team'\\''s tools'");
+        assert_eq!(shell_arg("--help"), "-- '--help'");
+    }
+}
