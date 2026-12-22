@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::{Host, Url};
 
-use crate::{Endpoint, mcp::Redactor};
+use crate::{HttpEndpoint, mcp::Redactor};
 
 /// The token file in the state directory.
 pub const TOKENS_FILE: &str = "tokens.sops.yml";
@@ -335,7 +335,7 @@ impl CredentialStore for TokenStore {
 /// Adds a current access token to the endpoint's headers, refreshing it when
 /// it has expired, and adds the tokens to the values that get redacted.
 /// Fails with [`LoginRequired`] when there is no usable token.
-pub async fn authorize(endpoint: &mut Endpoint, store: &TokenStore) -> Result<()> {
+pub async fn authorize(endpoint: &mut HttpEndpoint, store: &TokenStore) -> Result<()> {
     let result = access_token(endpoint, store).await;
     endpoint.secrets.extend(store.tokens());
     let token = result.map_err(|error| Redactor::new(&endpoint.secrets).error(error))?;
@@ -346,7 +346,7 @@ pub async fn authorize(endpoint: &mut Endpoint, store: &TokenStore) -> Result<()
     Ok(())
 }
 
-async fn access_token(endpoint: &Endpoint, store: &TokenStore) -> Result<String> {
+async fn access_token(endpoint: &HttpEndpoint, store: &TokenStore) -> Result<String> {
     let Some(entry) = store.entry()? else {
         return Err(LoginRequired.into());
     };
@@ -359,7 +359,7 @@ async fn access_token(endpoint: &Endpoint, store: &TokenStore) -> Result<String>
     }
 }
 
-async fn refresh(endpoint: &Endpoint, store: &TokenStore, entry: Entry) -> Result<String> {
+async fn refresh(endpoint: &HttpEndpoint, store: &TokenStore, entry: Entry) -> Result<String> {
     let metadata: AuthorizationMetadata = serde_json::from_value(entry.0["metadata"].clone())
         .context("stored OAuth metadata is invalid")?;
     check_metadata(&metadata)?;
@@ -447,7 +447,11 @@ impl Login {
     /// Discovers the authorization server, checks it, registers mfleet as a
     /// client unless the connector names one, and builds the authorization
     /// URL with PKCE. `redirect_uri` must be a loopback URL.
-    pub async fn start(endpoint: &Endpoint, store: &TokenStore, redirect_uri: Url) -> Result<Self> {
+    pub async fn start(
+        endpoint: &HttpEndpoint,
+        store: &TokenStore,
+        redirect_uri: Url,
+    ) -> Result<Self> {
         let redactor = Redactor::new(&endpoint.secrets);
         match Self::start_session(endpoint, store, &redirect_uri).await {
             Ok((session, state, issuer)) => Ok(Self {
@@ -462,7 +466,7 @@ impl Login {
     }
 
     async fn start_session(
-        endpoint: &Endpoint,
+        endpoint: &HttpEndpoint,
         store: &TokenStore,
         redirect_uri: &Url,
     ) -> Result<(AuthorizationSession, String, Option<String>)> {

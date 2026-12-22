@@ -57,6 +57,7 @@ fn connector_command(config: &TempDir, args: &[&str]) -> Command {
     command
         .env("MFLEET_CONFIG_DIR", config.path())
         .env("MFLEET_CACHE_DIR", config.path().join("cache"))
+        .env("MFLEET_STATE_DIR", config.path().join("state"))
         .env("NO_PROXY", "127.0.0.1")
         .env("SOPS_AGE_KEY_FILE", config.path().join("age.key"))
         .env_remove("SOPS_AGE_KEY")
@@ -1324,4 +1325,380 @@ async fn search_redacts_literal_query_credentials_in_replies_errors_and_cache() 
             .unwrap()
             .contains("could not connect")
     );
+}
+
+fn python3_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        match std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+        {
+            Ok(output) => {
+                assert!(output.status.success(), "{output:?}");
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipping stdio fixture: python3 is not on PATH");
+                false
+            }
+            Err(error) => panic!("{error}"),
+        }
+    })
+}
+
+fn stdio_connector(config: &TempDir, name: &str, mode: &str, env: &str) {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stdio_server.py"
+    );
+    let yaml = format!(
+        "type: mcp\ncommand: python3\nargs: [{script:?}, {mode:?}]\ncwd: {:?}\n{env}",
+        config.path().to_str().unwrap()
+    );
+    write_connector(config.path(), name, &yaml);
+}
+
+fn stdio_log(config: &TempDir, name: &str) -> std::path::PathBuf {
+    config.path().join("state/logs").join(format!("{name}.log"))
+}
+
+const STDIO_TOKEN: &str = "a/b?c + fixture-secret";
+const SECRET_ENV: &str = "env:\n  TEST_TOKEN: ${secret:test.token}\n";
+
+#[tokio::test]
+async fn stdio_call_and_show_use_the_configured_process_and_redact_its_secret() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
+        return;
+    }
+    stdio_connector(&config, "local", "graceful", SECRET_ENV);
+    let output = run(&config, &["call", "local", "stdio_echo", "{}"], None, 0).await;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "env correct: True; [redacted]\n"
+    );
+    assert!(output.stderr.is_empty());
+    assert!(config.path().join("stdin-closed").exists());
+
+    let output = run(&config, &["show", "local"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Command: \"python3\""), "{stdout}");
+    assert!(
+        stdout.contains("Args: [") && stdout.contains("graceful"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Cwd: {}", config.path().display())),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("TEST_TOKEN: ${secret:test.token}"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("stdio_echo  Echo over stdio. [redacted]"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(STDIO_TOKEN) && !stdout.contains("fixture stderr"));
+    assert!(output.stderr.is_empty());
+
+    let log = fs::read_to_string(stdio_log(&config, "local")).unwrap();
+    for header in log.lines().filter(|line| line.starts_with("--- ")) {
+        let pid = header.split_whitespace().nth(2).unwrap();
+        assert!(
+            log.contains(&format!("[{pid}] fixture stderr [redacted]")),
+            "{log}"
+        );
+    }
+    assert_eq!(log.matches("fixture stderr [redacted]").count(), 2, "{log}");
+    assert_eq!(log.matches("command=\"python3\"").count(), 2, "{log}");
+    assert!(
+        !log.contains("pid=-") && !log.contains(STDIO_TOKEN),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn search_mixes_stdio_and_http_and_reports_stdio_startup_failures() {
+    if !python3_available() {
+        return;
+    }
+    let config = serve().await;
+    stdio_connector(&config, "local", "normal", "");
+    stdio_connector(&config, "crash", "early", "");
+    let output = run(&config, &["search", "echo"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stdio_echo"), "{stdout}");
+    assert!(stdout.contains("Echo a message."), "{stdout}");
+    assert!(
+        stdout.contains("Connector problems") && stdout.contains("fixture stderr"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(stdio_log(&config, "crash").to_str().unwrap()),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Check: mfleet connector show crash"),
+        "{stdout}"
+    );
+    assert!(output.stderr.is_empty());
+
+    let output = run(&config, &["search", "echo"], None, 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains("stdio_echo"));
+    let log = fs::read_to_string(stdio_log(&config, "local")).unwrap();
+    assert_eq!(log.matches("command=\"python3\"").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn stdio_failure_reports_redacted_stderr_for_initialization_and_tool_calls() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
+        return;
+    }
+    stdio_connector(&config, "early", "early", SECRET_ENV);
+    stdio_connector(&config, "crash", "crash", SECRET_ENV);
+    for (name, args, expected) in [
+        ("early", &["show", "early"][..], "fixture stderr [redacted]"),
+        (
+            "crash",
+            &["call", "crash", "stdio_echo", "{}"][..],
+            "tool request crashed [redacted]",
+        ),
+    ] {
+        let output = run(&config, args, None, 4).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(
+            stderr.contains(stdio_log(&config, name).to_str().unwrap()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(STDIO_TOKEN), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn stdio_missing_command_is_a_config_error() {
+    let config = tempfile::tempdir().unwrap();
+    let command = "mfleet-command-that-does-not-exist";
+    write_connector(
+        config.path(),
+        "missing",
+        &format!("type: mcp\ncommand: {command}\n"),
+    );
+
+    let output = run(&config, &["show", "missing"], None, 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(command) && stderr.contains("command not found"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(stdio_log(&config, "missing").to_str().unwrap()),
+        "{stderr}"
+    );
+    let output = run(&config, &["search", "echo"], None, 3).await;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Check: mfleet connector show missing")
+    );
+}
+
+#[tokio::test]
+async fn stdio_rotates_the_log_and_keeps_only_the_previous_file() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    stdio_connector(&config, "local", "normal", "");
+    let log = stdio_log(&config, "local");
+    let previous = log.with_extension("log.1");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&previous, "previous run").unwrap();
+    let full = vec![b'x'; 1024 * 1024];
+    fs::write(&log, &full).unwrap();
+    run(&config, &["show", "local"], None, 0).await;
+    assert_eq!(fs::read(previous).unwrap(), full);
+    let current = fs::read_to_string(log).unwrap();
+    assert!(current.contains("command=\"python3\"") && current.contains("fixture stderr"));
+}
+
+#[tokio::test]
+async fn stdio_unusable_working_directory_is_a_config_error() {
+    let config = tempfile::tempdir().unwrap();
+    let cwd = config.path().join("unusable");
+    write_connector(
+        config.path(),
+        "bad-cwd",
+        &format!("type: mcp\ncommand: mfleet-nonexistent-fixture\ncwd: {cwd:?}\n"),
+    );
+    let output = run(&config, &["show", "bad-cwd"], None, 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("working directory is unavailable"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(cwd.to_str().unwrap()), "{stderr}");
+
+    fs::write(&cwd, "").unwrap();
+    let output = run(&config, &["search", "echo", "--json"], None, 3).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["problems"][0]["kind"], "config", "{report}");
+    assert!(
+        report["problems"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(cwd.to_str().unwrap()),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_preserves_a_successful_call_when_stderr_drain_times_out() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    // Any resolved value that appears in cleanup diagnostics also needs redaction.
+    let connector = "private-connector-name";
+    let secrets = format!("test:\n  token: {STDIO_TOKEN:?}\n  name: {connector:?}\n");
+    if !write_secrets(&config, &secrets) {
+        return;
+    }
+    let env = format!("{SECRET_ENV}  TEST_NAME: ${{secret:test.name}}\n");
+    stdio_connector(&config, connector, "detached", &env);
+    let output = timeout(
+        Duration::from_secs(5),
+        run(&config, &["call", connector, "stdio_echo", "{}"], None, 0),
+    )
+    .await;
+    // Release the fixture even if the CLI has failed to return.
+    fs::write(config.path().join("detach-release"), "").unwrap();
+    let output = output.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "env correct: True; [redacted]\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: timed out draining server stderr"),
+        "{stderr}"
+    );
+    let redacted_path = stdio_log(&config, "[redacted]");
+    assert!(stderr.contains(redacted_path.to_str().unwrap()), "{stderr}");
+    assert!(
+        !stderr.contains(connector) && !stderr.contains(STDIO_TOKEN),
+        "{stderr}"
+    );
+
+    let log = fs::read_to_string(stdio_log(&config, connector)).unwrap();
+    assert!(log.contains("fixture stderr [redacted]"), "{log}");
+    assert!(!log.contains(STDIO_TOKEN), "{log}");
+}
+
+#[cfg(unix)]
+async fn assert_stdio_processes_exit(args: &[&str], signals: &[&str], code: i32) {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    stdio_connector(&config, "hang", "hang", "");
+    let cli = connector_command(&config, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid_path = config.path().join("pids");
+    let pids = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(pids) = fs::read_to_string(&pid_path)
+                && pids.ends_with('\n')
+            {
+                break pids;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (index, signal) in signals.iter().enumerate() {
+        if index > 0 {
+            // Let mfleet observe the first signal before sending another of the same kind.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            Command::new("kill")
+                .args([*signal, &cli.id().unwrap().to_string()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+    }
+    let limit = if signals.len() > 1 { 3 } else { 27 };
+    let output = timeout(Duration::from_secs(limit), cli.wait_with_output()).await;
+    for (index, pid) in pids.split_whitespace().enumerate() {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .await
+            .unwrap();
+        let state = std::str::from_utf8(&ps.stdout).unwrap().trim();
+        if !(state.is_empty() || (index > 0 && state.starts_with('Z'))) {
+            // Clean up the fixture before reporting a regression.
+            let leader = pids.split_whitespace().next().unwrap();
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{leader}")])
+                .status()
+                .await;
+            panic!("process {pid} is still running ({state})");
+        }
+    }
+    let output = output.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    if signals.is_empty() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("timed out initializing MCP") && stdout.contains("fixture stderr"),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_timeout_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["search", "echo"], &[], 4).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_ctrl_c_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["search", "echo"], &["-INT"], 130).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_show_sigterm_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["show", "hang"], &["-TERM"], 143).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_sighup_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["search", "echo"], &["-HUP"], 129).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_second_ctrl_c_skips_the_grace_period_and_reaps_the_server() {
+    assert_stdio_processes_exit(&["search", "echo"], &["-INT", "-INT"], 130).await;
 }

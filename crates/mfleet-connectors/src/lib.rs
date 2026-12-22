@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod mcp;
 pub mod oauth;
+mod stdio;
 pub mod template;
 
 use std::{
@@ -10,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use http::{HeaderName, HeaderValue, header};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
@@ -22,10 +23,29 @@ use template::Template;
 #[derive(Debug)]
 pub struct Connector {
     pub path: PathBuf,
+    pub transport: Transport,
+}
+
+#[derive(Debug)]
+pub enum Transport {
+    Http(HttpConnector),
+    Stdio(StdioConnector),
+}
+
+#[derive(Debug)]
+pub struct HttpConnector {
     pub url: Template,
     pub headers: BTreeMap<String, Template>,
     /// Set when the server needs an OAuth login (`auth: oauth`).
     pub auth: Option<OAuth>,
+}
+
+#[derive(Debug)]
+pub struct StdioConnector {
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<String, Template>,
 }
 
 /// OAuth settings from the connector file. Without a client ID, mfleet
@@ -44,7 +64,20 @@ pub(crate) struct OAuthClient {
 
 /// A connector with its references resolved. It holds secret values, so it
 /// deliberately has no `Debug` and must not be printed.
-pub struct Endpoint {
+pub enum Endpoint {
+    Http(HttpEndpoint),
+    Stdio(StdioEndpoint),
+}
+
+pub struct StdioEndpoint {
+    pub config: StdioConnector,
+    pub cwd: PathBuf,
+    env: BTreeMap<String, String>,
+    secrets: Vec<String>,
+}
+
+pub struct HttpEndpoint {
+    pub config: HttpConnector,
     pub url: Url,
     pub headers: HashMap<HeaderName, HeaderValue>,
     /// Every secret value as inserted, raw and URL-encoded, so McpClient can
@@ -61,11 +94,61 @@ const URL_VALUE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 impl Connector {
+    pub fn resolve(self, mut secret: impl FnMut(&str) -> Result<String>) -> Result<Endpoint> {
+        match self.transport {
+            Transport::Http(http) => http.resolve(&self.path, secret).map(Endpoint::Http),
+            Transport::Stdio(stdio) => {
+                let mut secrets = Vec::new();
+                let mut env = BTreeMap::new();
+                for (name, value) in &stdio.env {
+                    let value = value.render(&mut |key| {
+                        let value = secret(key)?;
+                        secrets.push(value.clone());
+                        Ok(value)
+                    })?;
+                    ensure!(
+                        !value.contains('\0'),
+                        "invalid value for environment variable {name:?} in {}",
+                        self.path.display()
+                    );
+                    env.insert(name.clone(), value);
+                }
+                let cwd = stdio_working_directory(stdio.cwd.as_deref(), std::env::current_dir)?;
+                Ok(Endpoint::Stdio(StdioEndpoint {
+                    config: stdio,
+                    cwd,
+                    env,
+                    secrets,
+                }))
+            }
+        }
+    }
+}
+
+fn stdio_working_directory(
+    cwd: Option<&Path>,
+    current_dir: impl FnOnce() -> io::Result<PathBuf>,
+) -> Result<PathBuf> {
+    match cwd {
+        Some(cwd) if cwd.is_absolute() => Ok(cwd.to_owned()),
+        cwd => {
+            let current =
+                current_dir().context("could not resolve the current working directory")?;
+            Ok(cwd.map_or_else(|| current.clone(), |cwd| current.join(cwd)))
+        }
+    }
+}
+
+impl HttpConnector {
     /// Resolves references, calling `secret` for each `${secret:...}` key.
     /// A secret in the URL is percent-encoded, so it is always data and never
     /// adds a `/`, `?`, `&` or `#` to the URL.
     /// Errors name the field, never the resolved value.
-    pub fn resolve(&self, mut secret: impl FnMut(&str) -> Result<String>) -> Result<Endpoint> {
+    fn resolve(
+        self,
+        path: &Path,
+        mut secret: impl FnMut(&str) -> Result<String>,
+    ) -> Result<HttpEndpoint> {
         let mut secrets = Vec::new();
         let url = self.url.render(&mut |key| {
             let value = secret(key)?;
@@ -80,7 +163,7 @@ impl Connector {
         };
         let url = checked
             .and_then(|()| parse_url(&url))
-            .with_context(|| format!("invalid resolved URL in {}", self.path.display()))?;
+            .with_context(|| format!("invalid resolved URL in {}", path.display()))?;
         collect_query_credentials(&url, &mut secrets);
         let mut headers = HashMap::new();
         for (name, value) in &self.headers {
@@ -90,10 +173,7 @@ impl Connector {
                 Ok(value)
             })?;
             let mut value = HeaderValue::try_from(value).with_context(|| {
-                format!(
-                    "invalid value for header {name:?} in {}",
-                    self.path.display()
-                )
+                format!("invalid value for header {name:?} in {}", path.display())
             })?;
             let name = HeaderName::try_from(name.as_str())?;
             if let Ok(text) = value.to_str() {
@@ -131,7 +211,8 @@ impl Connector {
             }
             None => None,
         };
-        Ok(Endpoint {
+        Ok(HttpEndpoint {
+            config: self,
             url,
             headers,
             secrets,
@@ -169,10 +250,17 @@ fn collect_query_credentials(url: &Url, secrets: &mut Vec<String>) {
 struct ConnectorFile {
     #[serde(rename = "type")]
     kind: ConnectorType,
-    url: String,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-    auth: Option<AuthFile>,
+    #[serde(default, deserialize_with = "present")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    cwd: Option<String>,
+    env: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "present")]
+    headers: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "present")]
+    auth: Option<Option<AuthFile>>,
 }
 
 /// `auth: oauth`, or `auth: {oauth: {client_id: ..., client_secret: ...}}`.
@@ -292,29 +380,102 @@ fn entry_name(entry: io::Result<fs::DirEntry>, directory: &Path) -> Result<Optio
     Ok(Some(name.to_owned()))
 }
 
-fn parse(path: PathBuf, data: &str) -> Result<Connector> {
-    let (url, headers, auth) =
-        parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
-    Ok(Connector {
-        path,
-        url,
-        headers,
-        auth,
-    })
+// Keep presence distinct from omission even when the YAML value is null.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
-type Parsed = (Template, BTreeMap<String, Template>, Option<OAuth>);
+fn parse(path: PathBuf, data: &str) -> Result<Connector> {
+    let transport =
+        parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
+    Ok(Connector { path, transport })
+}
 
-fn parse_file(data: &str) -> Result<Parsed> {
+fn parse_file(data: &str) -> Result<Transport> {
     // YAML snippets may include credentials on lines next to the error.
     let options = serde_saphyr::options! { with_snippet: false, emit_comments: false };
     let ConnectorFile {
         kind: ConnectorType::Mcp,
         url,
+        command,
+        args,
+        cwd,
+        env,
         headers,
         auth,
     } = serde_saphyr::from_str_with_options(data, options)?;
-    let url = Template::parse(&url).context("invalid URL")?;
+    match (url, command) {
+        (Some(url), None) => {
+            ensure!(
+                args.is_none() && cwd.is_none() && env.is_none(),
+                "args, cwd, and env require a stdio connector"
+            );
+            parse_http(&url, headers.unwrap_or_default(), auth.flatten()).map(Transport::Http)
+        }
+        (None, Some(command)) => {
+            ensure!(
+                headers.is_none() && auth.is_none(),
+                "headers and auth require an HTTP connector"
+            );
+            let command = process_literal(command, "command")?;
+            ensure!(!command.is_empty(), "command must not be empty");
+            let args = args
+                .unwrap_or_default()
+                .into_iter()
+                .map(|arg| process_literal(arg, "args"))
+                .collect::<Result<_>>()?;
+            let cwd = cwd
+                .map(|cwd| -> Result<_> {
+                    let cwd = process_literal(cwd, "cwd")?;
+                    ensure!(!cwd.is_empty(), "cwd must not be empty");
+                    Ok(PathBuf::from(cwd))
+                })
+                .transpose()?;
+            let mut templates = BTreeMap::new();
+            for (name, value) in env.unwrap_or_default() {
+                ensure!(
+                    !name.is_empty() && !name.contains(['=', '\0']) && !name.contains("${"),
+                    "invalid environment variable name {name:?}"
+                );
+                let value = Template::parse(&value)
+                    .with_context(|| format!("invalid value for environment variable {name:?}"))?;
+                templates.insert(name, value);
+            }
+            Ok(Transport::Stdio(StdioConnector {
+                command,
+                args,
+                cwd,
+                env: templates,
+            }))
+        }
+        _ => bail!("exactly one of url or command is required"),
+    }
+}
+
+fn process_literal(value: String, field: &str) -> Result<String> {
+    ensure!(
+        !value.split("${").skip(1).any(|rest| {
+            let reference = rest.split(['}', '{']).next().unwrap_or_default();
+            reference.split_once(':').is_some_and(|(namespace, _)| {
+                !namespace.is_empty() && namespace.chars().all(|c| !c.is_whitespace())
+            })
+        }),
+        "{field} cannot contain references"
+    );
+    ensure!(!value.contains('\0'), "{field} cannot contain a NUL byte");
+    Ok(value)
+}
+
+fn parse_http(
+    url: &str,
+    headers: BTreeMap<String, String>,
+    auth: Option<AuthFile>,
+) -> Result<HttpConnector> {
+    let url = Template::parse(url).context("invalid URL")?;
     // Without references the URL can be checked now, before any network use.
     if let Some(literal) = url.as_literal() {
         parse_url(&literal)?;
@@ -368,7 +529,11 @@ fn parse_file(data: &str) -> Result<Parsed> {
             "an OAuth connector needs an HTTPS URL (plain HTTP only to localhost)"
         );
     }
-    Ok((url, templates, auth))
+    Ok(HttpConnector {
+        url,
+        headers: templates,
+        auth,
+    })
 }
 
 /// Headers that rmcp or reqwest set themselves, in lowercase.
@@ -418,12 +583,136 @@ mod tests {
     const FILE: &str = "deepwiki.yml";
     const VALID: &str = "type: mcp\nurl: https://mcp.deepwiki.com/mcp\n";
 
+    fn http(connector: &Connector) -> &HttpConnector {
+        let Transport::Http(http) = &connector.transport else {
+            panic!("expected an HTTP connector");
+        };
+        http
+    }
+
+    fn resolve_http(
+        connector: Connector,
+        secret: impl FnMut(&str) -> Result<String>,
+    ) -> Result<HttpEndpoint> {
+        let Endpoint::Http(endpoint) = connector.resolve(secret)? else {
+            panic!("expected an HTTP endpoint");
+        };
+        Ok(endpoint)
+    }
+
     #[test]
     fn parses_mcp_connector() {
         let connector = parse(FILE.into(), VALID).unwrap();
         assert_eq!(connector.path, Path::new(FILE));
-        assert_eq!(connector.url.to_string(), "https://mcp.deepwiki.com/mcp");
-        assert!(connector.headers.is_empty());
+        assert_eq!(
+            http(&connector).url.to_string(),
+            "https://mcp.deepwiki.com/mcp"
+        );
+        assert!(http(&connector).headers.is_empty());
+    }
+
+    #[test]
+    fn parses_stdio_and_resolves_only_environment_values() {
+        let connector = parse(
+            FILE.into(),
+            "type: mcp\ncommand: fixture\nargs: [mcp, '$$', '${HOME}']\ncwd: /work\nenv:\n  TOKEN: prefix-${secret:test.token}\n",
+        ).unwrap();
+        let Transport::Stdio(stdio) = &connector.transport else {
+            panic!("expected a stdio connector");
+        };
+        assert_eq!(stdio.command, "fixture");
+        assert_eq!(stdio.args, ["mcp", "$$", "${HOME}"]);
+        assert_eq!(stdio.cwd.as_deref(), Some(Path::new("/work")));
+        assert_eq!(
+            stdio.env["TOKEN"].to_string(),
+            "prefix-${secret:test.token}"
+        );
+        let Endpoint::Stdio(endpoint) = connector
+            .resolve(|key| {
+                assert_eq!(key, "test.token");
+                Ok("a/b +".into())
+            })
+            .unwrap()
+        else {
+            panic!("expected a stdio endpoint");
+        };
+        assert_eq!(endpoint.env["TOKEN"], "prefix-a/b +");
+        assert_eq!(endpoint.secrets, ["a/b +"]);
+    }
+
+    #[test]
+    fn stdio_working_directory_resolves_relative_paths_from_the_invocation_directory() {
+        let invocation = tempfile::tempdir().unwrap();
+        let current_dir = || Ok(invocation.path().to_owned());
+        assert_eq!(
+            stdio_working_directory(None, current_dir).unwrap(),
+            invocation.path()
+        );
+        assert_eq!(
+            stdio_working_directory(Some(Path::new("workspace")), current_dir).unwrap(),
+            invocation.path().join("workspace"),
+        );
+    }
+
+    #[test]
+    fn stdio_absolute_working_directory_works_after_the_invocation_directory_disappears() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = stdio_working_directory(Some(workspace.path()), || {
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .unwrap();
+        assert_eq!(cwd, workspace.path());
+    }
+
+    #[test]
+    fn validates_stdio_fields_and_transport_selection() {
+        for (fields, expected) in [
+            ("", "exactly one"),
+            ("url: https://example.com\ncommand: fixture", "exactly one"),
+            ("command: fixture\nheaders: {}", "headers and auth"),
+            ("command: fixture\nauth: oauth", "headers and auth"),
+            ("command: fixture\nauth: null", "headers and auth"),
+            ("command: ${var:cmd}", "command cannot contain references"),
+            (
+                "command: fixture\nargs: ['${env:arg}']",
+                "args cannot contain references",
+            ),
+            (
+                "command: fixture\ncwd: ${other:dir}",
+                "cwd cannot contain references",
+            ),
+            (
+                "command: ${secret:cmd}",
+                "command cannot contain references",
+            ),
+            (
+                "command: fixture\nargs: ['${secret:arg}']",
+                "args cannot contain references",
+            ),
+            (
+                "command: fixture\ncwd: ${secret:dir}",
+                "cwd cannot contain references",
+            ),
+            (
+                "command: fixture\nenv: {'${secret:name}': value}",
+                "invalid environment variable name",
+            ),
+            (
+                "command: fixture\nenv: {TOKEN: '${var:token}'}",
+                "unknown reference namespace",
+            ),
+            (
+                "url: https://example.com\nenv: {}",
+                "require a stdio connector",
+            ),
+            ("command: ''", "command must not be empty"),
+        ] {
+            let error = parse(FILE.into(), &format!("type: mcp\n{fields}\n")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{fields}: {error:#}"
+            );
+        }
     }
 
     #[test]
@@ -431,16 +720,15 @@ mod tests {
         let data = "type: mcp\nurl: https://example.com/${secret:path}\nheaders:\n  Authorization: Bearer ${secret:token}\n  X-Literal: $${x}\n";
         let connector = parse(FILE.into(), data).unwrap();
         assert_eq!(
-            connector.headers["Authorization"].to_string(),
+            http(&connector).headers["Authorization"].to_string(),
             "Bearer ${secret:token}"
         );
         let mut keys = Vec::new();
-        let endpoint = connector
-            .resolve(|key| {
-                keys.push(key.to_owned());
-                Ok(format!("{key}-value"))
-            })
-            .unwrap();
+        let endpoint = resolve_http(connector, |key| {
+            keys.push(key.to_owned());
+            Ok(format!("{key}-value"))
+        })
+        .unwrap();
         assert_eq!(keys, ["path", "token"]);
         assert_eq!(endpoint.url.as_str(), "https://example.com/path-value");
         assert_eq!(
@@ -462,7 +750,7 @@ mod tests {
     fn resolves_literal_header_credentials_alongside_secret_references() {
         let data = "type: mcp\nurl: https://example.com/${secret:tenant}/mcp\nheaders:\n  Authorization: Bearer literal-token\n";
         let connector = parse(FILE.into(), data).unwrap();
-        let endpoint = connector.resolve(|_| Ok("resolved-secret".into())).unwrap();
+        let endpoint = resolve_http(connector, |_| Ok("resolved-secret".into())).unwrap();
         assert!(
             endpoint
                 .secrets
@@ -475,9 +763,7 @@ mod tests {
     fn percent_encodes_secrets_in_the_url_but_not_in_headers() {
         let data = "type: mcp\nurl: https://example.com/${secret:a}/mcp?token=${secret:a}&x=1\nheaders:\n  X-Key: ${secret:a}\n";
         let connector = parse(FILE.into(), data).unwrap();
-        let endpoint = connector
-            .resolve(|_| Ok("a/b?c&d#e f+~-._".into()))
-            .unwrap();
+        let endpoint = resolve_http(connector, |_| Ok("a/b?c&d#e f+~-._".into())).unwrap();
         let encoded = "a%2Fb%3Fc%26d%23e%20f%2B~-._";
         assert_eq!(
             endpoint.url.as_str(),
@@ -540,9 +826,9 @@ mod tests {
 
     #[test]
     fn checks_urls_with_references_only_after_resolving() {
-        let connector = parse(FILE.into(), "type: mcp\nurl: https://${secret:url}\n").unwrap();
-        assert!(connector.resolve(|_| Ok(String::new())).is_err());
-        assert!(connector.resolve(|_| Ok("example.com".into())).is_ok());
+        let load = || parse(FILE.into(), "type: mcp\nurl: https://${secret:url}\n").unwrap();
+        assert!(load().resolve(|_| Ok(String::new())).is_err());
+        assert!(load().resolve(|_| Ok("example.com".into())).is_ok());
     }
 
     #[test]
@@ -599,29 +885,30 @@ mod tests {
     #[test]
     fn parses_oauth_settings() {
         let connector = parse(FILE.into(), &format!("{VALID}auth: oauth\n")).unwrap();
-        let auth = connector.auth.unwrap();
+        let auth = http(&connector).auth.as_ref().unwrap();
         assert!(auth.client_id.is_none() && auth.client_secret.is_none());
 
         let data = format!(
             "{VALID}auth:\n  oauth:\n    client_id: mfleet-app\n    client_secret: ${{secret:app.secret}}\n"
         );
         let connector = parse(FILE.into(), &data).unwrap();
-        let auth = connector.auth.as_ref().unwrap();
+        let auth = http(&connector).auth.as_ref().unwrap();
         assert_eq!(auth.client_id.as_deref(), Some("mfleet-app"));
         assert_eq!(
             auth.client_secret.as_ref().unwrap().to_string(),
             "${secret:app.secret}"
         );
-        let endpoint = connector.resolve(|_| Ok("s3cret".into())).unwrap();
+        let endpoint = resolve_http(connector, |_| Ok("s3cret".into())).unwrap();
         let client = endpoint.oauth.unwrap();
         assert_eq!(client.client_id.as_deref(), Some("mfleet-app"));
         assert_eq!(client.client_secret.as_deref(), Some("s3cret"));
         assert_eq!(endpoint.secrets, ["s3cret"]);
 
         let data = format!("{VALID}auth:\n  oauth:\n    client_id: app\n");
-        let auth = parse(FILE.into(), &data).unwrap().auth.unwrap();
+        let connector = parse(FILE.into(), &data).unwrap();
+        let auth = http(&connector).auth.as_ref().unwrap();
         assert!(auth.client_secret.is_none());
-        assert!(parse(FILE.into(), VALID).unwrap().auth.is_none());
+        assert!(http(&parse(FILE.into(), VALID).unwrap()).auth.is_none());
     }
 
     #[test]

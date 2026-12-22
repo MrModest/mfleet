@@ -18,11 +18,11 @@ Use `anyhow` in the binary. Libraries can start with `anyhow`; use `thiserror` w
 
 ## Async
 
-Libraries may expose `async fn` without starting a runtime. In production, the binary starts a current-thread Tokio runtime only for commands that need network access. This keeps other commands from paying for runtime startup.
+Libraries may expose `async fn` without starting a runtime. In production, the binary starts a current-thread Tokio runtime only for commands that talk to a server over HTTP or stdio. This keeps other commands from paying for runtime startup.
 
 ## Tests
 
-Put unit tests in a `#[cfg(test)] mod tests` in the same file as the code. Rust allows these tests to access private items. Put integration tests in `crates/<crate>/tests/`, where they exercise the public API or binary as a caller would. The binary's connector integration tests start a local axum server on an ephemeral loopback port with an rmcp streamable HTTP service. Its fixture advertises an echo tool and returns several result types, so tests can exercise the CLI without an external MCP server. One variant requires a bearer token and answers 401 or 403 otherwise. The OAuth tests in `tests/oauth.rs` use a fixture that is both the authorization server and the protected MCP server. They log in by pasting the redirect URL on stdin, so no browser is needed. Secrets tests encrypt a throwaway file with a fresh age key at test time; they skip with a message when `sops` or `age-keygen` is not on `PATH`. CI installs both.
+Put unit tests in a `#[cfg(test)] mod tests` in the same file as the code. Rust allows these tests to access private items. Put integration tests in `crates/<crate>/tests/`, where they exercise the public API or binary as a caller would. The binary's connector integration tests start a local axum server on an ephemeral loopback port with an rmcp streamable HTTP service. Its fixture advertises an echo tool and returns several result types, so tests can exercise the CLI without an external MCP server. One variant requires a bearer token and answers 401 or 403 otherwise. The stdio tests run the MCP fixture in `tests/fixtures/stdio_server.py` and skip with a message when `python3` is missing from `PATH`. The OAuth tests in `tests/oauth.rs` use a fixture that is both the authorization server and the protected MCP server. They log in by pasting the redirect URL on stdin, so no browser is needed. Secrets tests encrypt a throwaway file with a fresh age key at test time; they skip with a message when `sops` or `age-keygen` is not on `PATH`. CI installs both.
 
 ## Mutation testing
 

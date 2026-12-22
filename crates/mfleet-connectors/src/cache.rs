@@ -111,12 +111,28 @@ fn fingerprint(endpoint: &Endpoint) -> [u8; 32] {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
     };
-    field(endpoint.url.as_str().as_bytes());
-    let mut headers: Vec<_> = endpoint.headers.iter().collect();
-    headers.sort_unstable_by_key(|(name, _)| name.as_str());
-    for (name, value) in headers {
-        field(name.as_str().as_bytes());
-        field(value.as_bytes());
+    match endpoint {
+        Endpoint::Http(endpoint) => {
+            field(endpoint.url.as_str().as_bytes());
+            let mut headers: Vec<_> = endpoint.headers.iter().collect();
+            headers.sort_unstable_by_key(|(name, _)| name.as_str());
+            for (name, value) in headers {
+                field(name.as_str().as_bytes());
+                field(value.as_bytes());
+            }
+        }
+        Endpoint::Stdio(endpoint) => {
+            field(b"stdio");
+            field(endpoint.config.command.as_bytes());
+            field(endpoint.cwd.as_os_str().as_encoded_bytes());
+            field(&(endpoint.config.args.len() as u64).to_be_bytes());
+            for arg in &endpoint.config.args {
+                field(arg.as_bytes());
+            }
+            for name in endpoint.env.keys() {
+                field(name.as_bytes());
+            }
+        }
     }
     hash.finalize().into()
 }
@@ -163,6 +179,30 @@ mod tests {
                 .is_fresh()
         );
         assert!(cache.read(now - Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn stdio_cache_keys_use_process_settings_and_environment_names_only() {
+        let fingerprint_of = |command, args, cwd, name, value| {
+            let endpoint = parse(
+                "test.yml".into(),
+                &format!("type: mcp\ncommand: {command}\nargs: [{args}]\ncwd: {cwd}\nenv: {{{name}: {value}}}"),
+            ).unwrap().resolve(|_| unreachable!()).unwrap();
+            fingerprint(&endpoint)
+        };
+        let original = fingerprint_of("fixture", "mcp", "/work", "TOKEN", "first");
+        assert_eq!(
+            original,
+            fingerprint_of("fixture", "mcp", "/work", "TOKEN", "second")
+        );
+        for changed in [
+            fingerprint_of("different", "mcp", "/work", "TOKEN", "first"),
+            fingerprint_of("fixture", "mcp, --arg", "/work", "TOKEN", "first"),
+            fingerprint_of("fixture", "mcp", "/other", "TOKEN", "first"),
+            fingerprint_of("fixture", "mcp", "/work", "OTHER", "first"),
+        ] {
+            assert_ne!(original, changed);
+        }
     }
 
     #[test]
