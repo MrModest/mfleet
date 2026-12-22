@@ -498,6 +498,7 @@ async fn login_then_calls_refresh_and_store_rotated_tokens() {
 
     let tokens = fixture.state.path().join("tokens.sops.yml");
     let stored = fs::read_to_string(&tokens).unwrap();
+    assert_structured(&stored, "test");
     assert!(
         stored.contains("ENC[") && !stored.contains("tok-"),
         "{stored}"
@@ -846,12 +847,41 @@ async fn tokens_stay_encrypted_whatever_the_name_or_sops_config() {
     .unwrap();
     login_as(&fixture, "x_unencrypted", 0).await;
     let stored = fs::read_to_string(fixture.state.path().join("tokens.sops.yml")).unwrap();
-    assert!(
-        !stored.contains("tok-") && !stored.contains("x_unencrypted"),
-        "{stored}"
-    );
-    assert!(stored.starts_with("data: ENC[AES256_GCM,"), "{stored}");
+    assert!(!stored.contains("tok-"), "{stored}");
+    assert_structured(&stored, "x_unencrypted");
     run(&fixture, &["call", "x_unencrypted", "echo", PAYLOAD], 0).await;
+}
+
+/// The token file is ordinary sops YAML: key names stay readable, and every
+/// value that holds data is `ENC[...]`.
+fn assert_structured(stored: &str, name: &str) {
+    for key in [
+        "connectors:".to_owned(),
+        format!("    {name}:"),
+        "        resource: ENC[AES256_GCM,".to_owned(),
+        "        metadata:".to_owned(),
+        "            token_endpoint: ENC[AES256_GCM,".to_owned(),
+        "        credentials:".to_owned(),
+        "            client_id: ENC[AES256_GCM,".to_owned(),
+        "                access_token: ENC[AES256_GCM,".to_owned(),
+        "                refresh_token: ENC[AES256_GCM,".to_owned(),
+        "    encrypted_regex: ^".to_owned(),
+    ] {
+        assert!(
+            stored.lines().any(|line| line.starts_with(&key)),
+            "{key:?} missing in:\n{stored}"
+        );
+    }
+    // Outside the sops metadata, a value is encrypted, empty, or null.
+    let data = stored.split("\nsops:\n").next().unwrap();
+    for line in data.lines() {
+        let value = line.trim_start().trim_start_matches("- ");
+        let value = value.split_once(": ").map_or(value, |(_, value)| value);
+        let plain = !value.ends_with(':')
+            && !value.starts_with("ENC[AES256_GCM,")
+            && !["null", "[]", "{}"].contains(&value);
+        assert!(!plain, "plaintext value in {line:?}:\n{stored}");
+    }
 }
 
 #[tokio::test]
