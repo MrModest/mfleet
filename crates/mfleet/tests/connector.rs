@@ -1097,7 +1097,15 @@ async fn search_refresh_forces_a_request_even_with_a_fresh_cache() {
         "{text}"
     );
     assert!(text.contains("Used cached tools"), "{text}");
-    assert!(text.contains("Stop and ask the user"), "{text}");
+    assert!(
+        text.contains("Connector problems\nThese connectors could not be searched. If your task needs one, ask the user to fix it.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    Check: mfleet connector show test\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Stop"), "{text}");
 }
 
 #[tokio::test]
@@ -1175,8 +1183,7 @@ async fn search_reports_down_and_invalid_connectors_with_live_results() {
         assert_eq!(problem["tools_searched"], false);
         assert_eq!(problem["cached_age_seconds"], Value::Null);
         let fix = problem["fix"].as_str().unwrap();
-        assert!(fix.starts_with("Stop and ask the user"));
-        assert!(fix.contains(&format!("mfleet connector show {name}")));
+        assert_eq!(fix, format!("mfleet connector show {name}"));
     }
 }
 
@@ -1200,7 +1207,7 @@ async fn search_reports_rejected_credentials_on_stdout() {
         assert!(reason.contains(&format!("HTTP {status}")), "{reason}");
         assert!(reason.contains("token may be wrong or expired"), "{reason}");
         let fix = problem["fix"].as_str().unwrap();
-        assert!(fix.contains("update the connector credentials"), "{fix}");
+        assert_eq!(fix, "mfleet connector show test");
     }
 }
 

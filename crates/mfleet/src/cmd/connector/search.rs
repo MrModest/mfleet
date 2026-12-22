@@ -32,7 +32,7 @@ struct Problem {
     kind: Failure,
     connector: Option<String>,
     reason: String,
-    fix: String,
+    fix: Fix,
     tools_searched: bool,
     cached_age_seconds: Option<u64>,
     #[serde(skip)]
@@ -159,7 +159,7 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
                 kind,
                 connector: None,
                 reason: problem_reason(&error),
-                fix: fix("set MFLEET_CONFIG_DIR."),
+                fix: Fix::new("Fix", "set MFLEET_CONFIG_DIR"),
                 tools_searched: false,
                 cached_age_seconds: None,
                 stale_cache: false,
@@ -175,7 +175,7 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
                 kind: Failure::Config,
                 connector: None,
                 reason: problem_reason(&error),
-                fix: fix("fix access to the connectors directory."),
+                fix: Fix::new("Fix", "check access to the connectors directory"),
                 tools_searched: false,
                 cached_age_seconds: None,
                 stale_cache: false,
@@ -188,10 +188,10 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
             kind: Failure::Config,
             connector: None,
             reason: "No connectors are configured.".into(),
-            fix: fix(format_args!(
-                "add connector files to {}.",
-                directory.display()
-            )),
+            fix: Fix::new(
+                "Fix",
+                format!("add connector files to {}", directory.display()),
+            ),
             tools_searched: false,
             cached_age_seconds: None,
             stale_cache: false,
@@ -209,7 +209,7 @@ async fn gather(search: &mut Search, refresh: bool) -> CliResult<()> {
                     kind: Failure::Config,
                     connector: None,
                     reason: problem_reason(&error),
-                    fix: fix("fix the connector file named in the error."),
+                    fix: Fix::new("Fix", "correct the connector file named in the reason"),
                     tools_searched: false,
                     cached_age_seconds: None,
                     stale_cache: false,
@@ -359,26 +359,37 @@ fn problem_reason(error: &anyhow::Error) -> String {
     one_line(&format!("{error:#}"))
 }
 
-fn fix(action: impl std::fmt::Display) -> String {
-    format!("Stop and ask the user to {action}")
+/// What would repair a problem. The text format puts `verb` in front; `--json`
+/// has the text alone, a command wherever one exists.
+struct Fix {
+    verb: &'static str,
+    text: String,
 }
 
-fn connector_fix(kind: Failure, name: &str) -> String {
+impl Fix {
+    fn new(verb: &'static str, text: impl Into<String>) -> Self {
+        Self {
+            verb,
+            text: text.into(),
+        }
+    }
+}
+
+impl Serialize for Fix {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.text)
+    }
+}
+
+fn connector_fix(kind: Failure, name: &str) -> Fix {
+    let name = shell_arg(name);
     match kind {
-        Failure::Operation => fix("check that MFLEET_CACHE_DIR points to a writable directory."),
-        Failure::Usage => fix("check the search arguments with `mfleet connector search --help`."),
-        Failure::Config => fix(format_args!(
-            "fix the connector configuration and any referenced secrets, then run `mfleet connector show {}`.",
-            shell_arg(name),
-        )),
-        Failure::Connection => fix(format_args!(
-            "restore server reachability or update the connector credentials. Check the connector with `mfleet connector show {}`.",
-            shell_arg(name),
-        )),
-        Failure::Login => fix(format_args!(
-            "run: mfleet connector login {}",
-            shell_arg(name),
-        )),
+        Failure::Operation => Fix::new("Fix", "point MFLEET_CACHE_DIR at a writable directory"),
+        Failure::Usage => Fix::new("Check", "mfleet connector search --help"),
+        Failure::Config | Failure::Connection => {
+            Fix::new("Check", format!("mfleet connector show {name}"))
+        }
+        Failure::Login => Fix::new("Run", format!("mfleet connector login {name}")),
     }
 }
 
@@ -429,6 +440,10 @@ fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> 
                 writeln!(out)?;
             }
             writeln!(out, "Connector problems")?;
+            writeln!(
+                out,
+                "These connectors could not be searched. If your task needs one, ask the user to fix it."
+            )?;
         }
         for problem in &report.problems {
             let label = problem.connector.as_deref().unwrap_or("Search");
@@ -450,7 +465,12 @@ fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> 
             } else if !problem.tools_searched {
                 writeln!(out, "    Tools could not be searched.")?;
             }
-            writeln!(out, "    {}", one_line(&problem.fix))?;
+            writeln!(
+                out,
+                "    {}: {}",
+                problem.fix.verb,
+                one_line(&problem.fix.text)
+            )?;
         }
     }
     out.flush()

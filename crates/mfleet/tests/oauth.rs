@@ -914,7 +914,7 @@ async fn state_dir_falls_back_to_xdg_state_home_then_home() {
 
 // Search: a connector that needs a login must show up in the result.
 
-const NEEDS_LOGIN_FIX: &str = "Stop and ask the user to run: mfleet connector login";
+const NEEDS_LOGIN_FIX: &str = "mfleet connector login";
 
 /// Adds another OAuth connector for the same server. It has no login.
 fn add_connector(fixture: &Fixture, name: &str) {
@@ -960,13 +960,14 @@ async fn search_reports_a_connector_that_needs_login_next_to_a_healthy_one() {
     let output = run(&fixture, &["search", "echo"], 0).await;
     let stdout = text(&output.stdout);
     assert!(
-        stdout.starts_with("test  echo  Echo a message.\n\nConnector problems\n  needy: "),
+        stdout.starts_with(
+            "test  echo  Echo a message.\n\nConnector problems\nThese connectors could not be searched. If your task needs one, ask the user to fix it.\n  needy: "
+        ),
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "    Tools could not be searched.\n    Stop and ask the user to run: mfleet connector login needy\n"
-        ),
+        stdout
+            .contains("    Tools could not be searched.\n    Run: mfleet connector login needy\n"),
         "{stdout}"
     );
     // Search never starts a login.
@@ -995,11 +996,11 @@ async fn search_exits_five_when_login_is_the_only_obstacle() {
     let output = run(&fixture, &["search", "echo"], 5).await;
     let stdout = text(&output.stdout);
     assert!(
-        stdout.starts_with("Connector problems\n  test: login required"),
+        stdout.starts_with("Connector problems\nThese connectors could not be searched. If your task needs one, ask the user to fix it.\n  test: login required"),
         "{stdout}"
     );
     assert!(
-        stdout.contains(&format!("{NEEDS_LOGIN_FIX} test\n")),
+        stdout.contains(&format!("    Run: {NEEDS_LOGIN_FIX} test\n")),
         "{stdout}"
     );
     assert_eq!(text(&output.stderr), "");
@@ -1026,7 +1027,7 @@ async fn search_uses_a_cached_list_but_still_says_login_is_required() {
     let stdout = text(&output.stdout);
     assert!(
         stdout.starts_with(
-            "test  echo  Echo a message.\n\nConnector problems\n  test: login required"
+            "test  echo  Echo a message.\n\nConnector problems\nThese connectors could not be searched. If your task needs one, ask the user to fix it.\n  test: login required"
         ),
         "{stdout}"
     );
@@ -1036,7 +1037,7 @@ async fn search_uses_a_cached_list_but_still_says_login_is_required() {
         "{stdout}"
     );
     assert!(
-        stdout.contains(&format!("{NEEDS_LOGIN_FIX} test\n")),
+        stdout.contains(&format!("    Run: {NEEDS_LOGIN_FIX} test\n")),
         "{stdout}"
     );
 
