@@ -77,7 +77,7 @@ env:
 
 `connector show` prints the command, arguments, working directory, and environment entries, with references left unresolved. For stdio, references are allowed only in `env` values.
 
-Server stderr goes to `<state dir>/logs/<connector>.log` with resolved secrets redacted. See [Token file](#token-file) for how mfleet finds the state directory. Each run adds a header with the Unix timestamp, process ID if available, and command. At about 1 MiB, mfleet rotates the log to `<connector>.log.1` and keeps one previous file. A placeholder marks stderr lines longer than 16 KiB. A failed request includes the log path and recent stderr lines when available.
+Server stderr goes to `<state dir>/logs/<connector>.log` with resolved secrets redacted. See [Token file](#token-file) for how mfleet finds the state directory. Each run adds a header with the Unix timestamp, process ID if available, and command. Each stderr line starts with its server process ID so concurrent runs can share the same log. At about 1 MiB, mfleet rotates the log to `<connector>.log.1` and keeps one previous file. A placeholder marks stderr lines longer than 16 KiB. A failed request includes the log path and recent stderr lines when available. If cleanup fails after a tool replies, mfleet keeps the result and prints a warning.
 
 ### References
 
@@ -108,7 +108,7 @@ github:
   token: ghp_...
 ```
 
-mfleet runs `sops --decrypt` only when a command loads a connector that references a secret. A command keeps one decrypted copy, so it runs sops at most once. `connector list` never decrypts. Decrypted values stay in memory: mfleet does not write them to disk or print them. Anything it prints from the server or a library, such as tool results, tool descriptions, and error messages, has every resolved secret value, raw or URL-encoded, replaced with `[redacted]`, so an agent reading the output never sees one. A referenced key must hold a string. Keys that contain a dot cannot be referenced.
+mfleet runs `sops --decrypt` only when a command loads a connector that references a secret. A command keeps one decrypted copy, so it runs sops at most once. `connector list` never decrypts. Decrypted values stay in memory: mfleet does not write them to disk or print them. Anything it prints from the server or a library, such as tool results, tool descriptions, and error messages, has resolved secret values replaced with `[redacted]`. This includes the percent-encoded form of a secret inserted into a URL. A referenced key must hold a string. Keys that contain a dot cannot be referenced.
 
 ## OAuth
 
@@ -169,8 +169,8 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 0 | Success |
 | 1 | The tool or operation ran and reported an error (for example an MCP result with `isError: true`) |
 | 2 | Usage error: bad arguments or an invalid payload |
-| 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), a stdio executable that cannot be found, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
+| 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
 | 4 | Connector unreachable, an MCP protocol failure, or an OAuth token refresh that failed for a reason other than a rejected refresh token. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
 | 5 | Authorization required: an OAuth connector has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. The message says to run `mfleet connector login <name>`. `connector search` exits 5 only when no tool list could be searched and a connector needs a login; the problem on stdout gives the same command |
 
-Ctrl-C exits 130 after shutting down active stdio connectors.
+Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits.

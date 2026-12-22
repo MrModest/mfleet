@@ -123,10 +123,10 @@ fn fingerprint(endpoint: &Endpoint) -> [u8; 32] {
         }
         Endpoint::Stdio(endpoint) => {
             field(b"stdio");
-            field(endpoint.command.as_bytes());
+            field(endpoint.config.command.as_bytes());
             field(endpoint.cwd.as_os_str().as_encoded_bytes());
-            field(&(endpoint.args.len() as u64).to_be_bytes());
-            for arg in &endpoint.args {
+            field(&(endpoint.config.args.len() as u64).to_be_bytes());
+            for arg in &endpoint.config.args {
                 field(arg.as_bytes());
             }
             for name in endpoint.env.keys() {

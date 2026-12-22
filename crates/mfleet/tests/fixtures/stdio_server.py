@@ -20,6 +20,23 @@ if mode == "hang":
     Path("pids").write_text(f"{os.getpid()} {child.pid}\n")
     time.sleep(120)
 
+if mode == "detached":
+    # Hold the stderr pipe open after the MCP server exits. The test releases
+    # the helper, with the loop limit as a fallback if the test is interrupted.
+    subprocess.Popen(
+        [sys.executable, "-c", """
+from pathlib import Path
+import time
+for _ in range(160):
+    if Path('detach-release').exists():
+        break
+    time.sleep(0.05)
+"""],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:

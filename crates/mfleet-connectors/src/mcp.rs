@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, error::Error as _, path::Path, time::Duration};
+use std::{cmp::Reverse, error::Error as _, future::Future, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::{
@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::{HttpEndpoint, StdioEndpoint, oauth::LoginRequired, stdio::StdioSession};
 
-pub use crate::stdio::MissingCommand;
+pub use crate::stdio::StdioConfigError;
 
 pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 
@@ -32,7 +32,37 @@ pub struct McpClient {
     service: RunningService<RoleClient, ()>,
     redactor: Redactor,
     oauth: bool,
-    stdio: Option<StdioSession>,
+    stdio: Option<(StdioSession, StdioRequests)>,
+}
+
+#[derive(Clone, Default)]
+pub struct Shutdown {
+    pub interrupt: CancellationToken,
+    pub force: CancellationToken,
+}
+
+struct StdioRequests {
+    shutdown: Shutdown,
+    deadline: Option<Instant>,
+}
+
+async fn wait_for_reply<T>(
+    stdio: Option<&StdioRequests>,
+    duration: Duration,
+    request: impl Future<Output = T>,
+    elapsed: &'static str,
+) -> Result<T> {
+    let local = Instant::now() + duration;
+    if let Some(stdio) = stdio {
+        let deadline = stdio.deadline.map_or(local, |deadline| deadline.min(local));
+        tokio::select! {
+            biased;
+            _ = stdio.shutdown.interrupt.cancelled() => Err(anyhow!("interrupted")),
+            result = timeout_at(deadline, request) => result.context(elapsed),
+        }
+    } else {
+        timeout_at(local, request).await.context(elapsed)
+    }
 }
 
 impl McpClient {
@@ -78,34 +108,42 @@ impl McpClient {
     pub async fn connect_stdio(
         endpoint: &StdioEndpoint,
         log_path: &Path,
-        interrupt: CancellationToken,
+        shutdown: Shutdown,
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        if interrupt.is_cancelled() {
+        if shutdown.interrupt.is_cancelled() {
             return Err(anyhow!("interrupted"));
         }
         let redactor = Redactor::new(&endpoint.secrets);
-        let (transport, stdio) =
-            StdioSession::spawn(endpoint, log_path, interrupt, deadline, &redactor).await?;
-        let service = tokio::select! {
-            _ = stdio.interrupt.cancelled() => Err(anyhow!("interrupted")),
-            result = timeout_at(stdio.deadline(DISCOVERY_TIMEOUT), ().serve(transport)) => {
-                match result {
-                    Ok(result) => result.map_err(anyhow::Error::from),
-                    Err(_) => Err(anyhow!("timed out initializing MCP")),
-                }
-            }
-        };
+        let (transport, stdio) = StdioSession::spawn(endpoint, log_path, &redactor)?;
+        let requests = StdioRequests { shutdown, deadline };
+        let service = wait_for_reply(
+            Some(&requests),
+            DISCOVERY_TIMEOUT,
+            ().serve(transport),
+            "timed out initializing MCP",
+        )
+        .await
+        .and_then(|result| result.map_err(anyhow::Error::from));
         match service {
             Ok(service) => Ok(Self {
                 service,
                 redactor,
                 oauth: false,
-                stdio: Some(stdio),
+                stdio: Some((stdio, requests)),
             }),
             Err(error) => {
-                let error = error.context(format!("could not initialize {:?}", endpoint.command));
-                stdio.finish(Err(redactor.error(error))).await
+                let error = error.context(format!(
+                    "could not initialize {:?}",
+                    endpoint.config.command
+                ));
+                stdio
+                    .finish(
+                        Err(redactor.error(error)),
+                        &requests.shutdown.force,
+                        &redactor,
+                    )
+                    .await
             }
         }
     }
@@ -117,17 +155,14 @@ impl McpClient {
         failure: &'static str,
         elapsed: &'static str,
     ) -> Result<T> {
-        let result = if let Some(stdio) = &self.stdio {
-            tokio::select! {
-                _ = stdio.interrupt.cancelled() => return Err(anyhow!("interrupted")),
-                result = timeout_at(stdio.deadline(duration), request) => result,
-            }
-        } else {
-            timeout(duration, request).await
-        };
-        result
-            .context(elapsed)?
-            .map_err(|error| self.service_error(error, failure))
+        wait_for_reply(
+            self.stdio.as_ref().map(|(_, requests)| requests),
+            duration,
+            request,
+            elapsed,
+        )
+        .await?
+        .map_err(|error| self.service_error(error, failure))
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
@@ -165,14 +200,17 @@ impl McpClient {
     }
 
     pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-        if let Some(stdio) = self.stdio.take() {
-            let closed = self
+        if let Some((stdio, requests)) = self.stdio.take() {
+            if let Err(error) = self
                 .service
                 .close()
                 .await
-                .context("could not close MCP connection");
+                .context("could not close MCP connection")
+            {
+                stdio.warn(&self.redactor, &error);
+            }
             stdio
-                .finish(result.and_then(|value| closed.map(|_| value)))
+                .finish(result, &requests.shutdown.force, &self.redactor)
                 .await
         } else {
             // Give the SDK time to close the HTTP session before the runtime exits.

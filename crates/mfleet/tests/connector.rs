@@ -1327,6 +1327,26 @@ async fn search_redacts_literal_query_credentials_in_replies_errors_and_cache() 
     );
 }
 
+fn python3_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        match std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+        {
+            Ok(output) => {
+                assert!(output.status.success(), "{output:?}");
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipping stdio fixture: python3 is not on PATH");
+                false
+            }
+            Err(error) => panic!("{error}"),
+        }
+    })
+}
+
 fn stdio_connector(config: &TempDir, name: &str, mode: &str, env: &str) {
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1348,6 +1368,9 @@ const SECRET_ENV: &str = "env:\n  TEST_TOKEN: ${secret:test.token}\n";
 
 #[tokio::test]
 async fn stdio_call_and_show_use_the_configured_process_and_redact_its_secret() {
+    if !python3_available() {
+        return;
+    }
     let config = tempfile::tempdir().unwrap();
     if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
         return;
@@ -1384,6 +1407,13 @@ async fn stdio_call_and_show_use_the_configured_process_and_redact_its_secret() 
     assert!(output.stderr.is_empty());
 
     let log = fs::read_to_string(stdio_log(&config, "local")).unwrap();
+    for header in log.lines().filter(|line| line.starts_with("--- ")) {
+        let pid = header.split_whitespace().nth(2).unwrap();
+        assert!(
+            log.contains(&format!("[{pid}] fixture stderr [redacted]")),
+            "{log}"
+        );
+    }
     assert_eq!(log.matches("fixture stderr [redacted]").count(), 2, "{log}");
     assert_eq!(log.matches("command=\"python3\"").count(), 2, "{log}");
     assert!(
@@ -1394,6 +1424,9 @@ async fn stdio_call_and_show_use_the_configured_process_and_redact_its_secret() 
 
 #[tokio::test]
 async fn search_mixes_stdio_and_http_and_reports_stdio_startup_failures() {
+    if !python3_available() {
+        return;
+    }
     let config = serve().await;
     stdio_connector(&config, "local", "normal", "");
     stdio_connector(&config, "crash", "early", "");
@@ -1423,6 +1456,9 @@ async fn search_mixes_stdio_and_http_and_reports_stdio_startup_failures() {
 
 #[tokio::test]
 async fn stdio_failure_reports_redacted_stderr_for_initialization_and_tool_calls() {
+    if !python3_available() {
+        return;
+    }
     let config = tempfile::tempdir().unwrap();
     if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
         return;
@@ -1476,6 +1512,9 @@ async fn stdio_missing_command_is_a_config_error() {
 
 #[tokio::test]
 async fn stdio_rotates_the_log_and_keeps_only_the_previous_file() {
+    if !python3_available() {
+        return;
+    }
     let config = tempfile::tempdir().unwrap();
     stdio_connector(&config, "local", "normal", "");
     let log = stdio_log(&config, "local");
@@ -1490,8 +1529,72 @@ async fn stdio_rotates_the_log_and_keeps_only_the_previous_file() {
     assert!(current.contains("command=\"python3\"") && current.contains("fixture stderr"));
 }
 
+#[tokio::test]
+async fn stdio_unusable_working_directory_is_a_config_error() {
+    let config = tempfile::tempdir().unwrap();
+    let cwd = config.path().join("unusable");
+    write_connector(
+        config.path(),
+        "bad-cwd",
+        &format!("type: mcp\ncommand: mfleet-nonexistent-fixture\ncwd: {cwd:?}\n"),
+    );
+    let output = run(&config, &["show", "bad-cwd"], None, 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("working directory is unavailable"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(cwd.to_str().unwrap()), "{stderr}");
+
+    fs::write(&cwd, "").unwrap();
+    let output = run(&config, &["search", "echo", "--json"], None, 3).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["problems"][0]["kind"], "config", "{report}");
+    assert!(
+        report["problems"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(cwd.to_str().unwrap()),
+        "{report}"
+    );
+}
+
 #[cfg(unix)]
-async fn assert_stdio_processes_exit(interrupt: bool) {
+#[tokio::test]
+async fn stdio_preserves_a_successful_call_when_stderr_drain_times_out() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
+        return;
+    }
+    stdio_connector(&config, "local", "detached", SECRET_ENV);
+    let output = timeout(
+        Duration::from_secs(5),
+        run(&config, &["call", "local", "stdio_echo", "{}"], None, 0),
+    )
+    .await;
+    // Release the fixture even if the CLI has failed to return.
+    fs::write(config.path().join("detach-release"), "").unwrap();
+    let output = output.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "env correct: True; [redacted]\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: timed out draining server stderr"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(STDIO_TOKEN), "{stderr}");
+}
+
+#[cfg(unix)]
+async fn assert_stdio_processes_exit(signals: &[&str], code: i32) {
+    if !python3_available() {
+        return;
+    }
     let config = tempfile::tempdir().unwrap();
     stdio_connector(&config, "hang", "hang", "");
     let cli = connector_command(&config, &["search", "echo"])
@@ -1513,17 +1616,22 @@ async fn assert_stdio_processes_exit(interrupt: bool) {
     })
     .await
     .unwrap();
-    if interrupt {
+    for (index, signal) in signals.iter().enumerate() {
+        if index > 0 {
+            // Let mfleet observe the first signal before sending another of the same kind.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert!(
             Command::new("kill")
-                .args(["-INT", &cli.id().unwrap().to_string()])
+                .args([*signal, &cli.id().unwrap().to_string()])
                 .status()
                 .await
                 .unwrap()
                 .success()
         );
     }
-    let output = timeout(Duration::from_secs(27), cli.wait_with_output())
+    let limit = if signals.len() > 1 { 3 } else { 27 };
+    let output = timeout(Duration::from_secs(limit), cli.wait_with_output())
         .await
         .unwrap()
         .unwrap();
@@ -1539,12 +1647,8 @@ async fn assert_stdio_processes_exit(interrupt: bool) {
             "process {pid} is still running ({state})"
         );
     }
-    assert_eq!(
-        output.status.code(),
-        Some(if interrupt { 130 } else { 4 }),
-        "{output:?}"
-    );
-    if !interrupt {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    if signals.is_empty() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             stdout.contains("timed out initializing MCP") && stdout.contains("fixture stderr"),
@@ -1556,11 +1660,29 @@ async fn assert_stdio_processes_exit(interrupt: bool) {
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_timeout_reaps_the_server_and_stops_its_child() {
-    assert_stdio_processes_exit(false).await;
+    assert_stdio_processes_exit(&[], 4).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_ctrl_c_reaps_the_server_and_stops_its_child() {
-    assert_stdio_processes_exit(true).await;
+    assert_stdio_processes_exit(&["-INT"], 130).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_sigterm_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["-TERM"], 143).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_sighup_reaps_the_server_and_stops_its_child() {
+    assert_stdio_processes_exit(&["-HUP"], 129).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_second_ctrl_c_skips_the_grace_period_and_reaps_the_server() {
+    assert_stdio_processes_exit(&["-INT", "-INT"], 130).await;
 }

@@ -20,7 +20,7 @@ use tokio::{
     process::{ChildStderr, Command},
     sync::oneshot,
     task::JoinHandle,
-    time::{Instant, timeout},
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -31,15 +31,21 @@ const MAX_LINE: usize = 16 * 1024;
 const TAIL_LINES: usize = 5;
 
 #[derive(Debug)]
-pub struct MissingCommand;
+pub enum StdioConfigError {
+    MissingCommand,
+    WorkingDirectory,
+}
 
-impl fmt::Display for MissingCommand {
+impl fmt::Display for StdioConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("command not found")
+        f.write_str(match self {
+            Self::MissingCommand => "command not found",
+            Self::WorkingDirectory => "working directory is unavailable",
+        })
     }
 }
 
-impl std::error::Error for MissingCommand {}
+impl std::error::Error for StdioConfigError {}
 
 /// rmcp owns the transport while it initializes and serves the connection.
 /// Return the child when rmcp is done, including when initialization fails,
@@ -76,56 +82,63 @@ impl Drop for ChildTransport {
 }
 
 pub(crate) struct StdioSession {
-    pub(crate) interrupt: CancellationToken,
-    deadline: Option<Instant>,
     path: String,
     child: oneshot::Receiver<TokioChildProcess>,
     stderr: JoinHandle<(VecDeque<String>, io::Result<()>)>,
 }
 
 impl StdioSession {
-    pub(crate) async fn spawn(
+    pub(crate) fn spawn(
         endpoint: &StdioEndpoint,
         log_path: &Path,
-        interrupt: CancellationToken,
-        deadline: Option<Instant>,
         redactor: &Redactor,
     ) -> Result<(ChildTransport, Self)> {
         let path = redactor.redact(log_path.display().to_string());
-        let command = redactor.redact(format!("{:?}", endpoint.command));
+        let command = redactor.redact(format!("{:?}", endpoint.config.command));
+        let check_cwd = || {
+            // Looking up "." also checks search permission on the directory.
+            fs::metadata(endpoint.cwd.join(".")).map_err(|error| {
+                let cwd = redactor.redact(endpoint.cwd.display().to_string());
+                redactor
+                    .error(error.into())
+                    .context(cwd)
+                    .context(StdioConfigError::WorkingDirectory)
+            })
+        };
+        check_cwd()?;
         let log =
             Log::new(log_path).with_context(|| format!("could not open stderr log {path}"))?;
-        let mut process = Command::new(&endpoint.command);
+        let mut process = Command::new(&endpoint.config.command);
         process
-            .args(&endpoint.args)
+            .args(&endpoint.config.args)
             .envs(&endpoint.env)
             .current_dir(&endpoint.cwd)
             .kill_on_drop(true);
-        let spawned = if !endpoint.cwd.is_dir() {
-            let cwd = redactor.redact(endpoint.cwd.display().to_string());
-            Err(anyhow!("working directory is unavailable: {cwd}"))
-        } else {
-            TokioChildProcess::builder(process)
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| {
-                    let missing = error.kind() == io::ErrorKind::NotFound;
-                    let error = redactor.error(error.into());
-                    if missing {
-                        error.context(MissingCommand)
-                    } else {
-                        error
-                    }
-                })
-        };
+        let spawned = TokioChildProcess::builder(process)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                if let Err(cwd) = check_cwd() {
+                    return cwd;
+                }
+                let missing = error.kind() == io::ErrorKind::NotFound;
+                let error = redactor.error(error.into());
+                if missing {
+                    error.context(StdioConfigError::MissingCommand)
+                } else {
+                    error
+                }
+            });
         let pid = spawned.as_ref().ok().and_then(|(child, _)| child.id());
-        let log_header = log.header(pid, &command);
-        let (mut child, stderr) =
-            spawned.with_context(|| format!("could not start {command} (stderr log: {path})"))?;
-        if let Err(error) = log_header {
-            let _ = child.graceful_shutdown().await;
-            return Err(error).with_context(|| format!("could not write stderr log {path}"));
+        if let Err(error) = log.header(pid, &command) {
+            warn_cleanup(
+                &path,
+                redactor,
+                &anyhow::Error::new(error).context("could not write stderr log header"),
+            );
         }
+        let (child, stderr) =
+            spawned.with_context(|| format!("could not start {command} (stderr log: {path})"))?;
         let stderr = stderr.expect("the stdio connector pipes stderr");
         let log_redactor = Redactor::new(
             &endpoint
@@ -135,7 +148,7 @@ impl StdioSession {
                 .flat_map(|secret| secret.split('\n').map(str::to_owned))
                 .collect::<Vec<_>>(),
         );
-        let stderr = tokio::spawn(log.capture(stderr, log_redactor));
+        let stderr = tokio::spawn(log.capture(stderr, log_redactor, pid));
         let (return_child, child_rx) = oneshot::channel();
         let transport = ChildTransport {
             child: Some((child, return_child)),
@@ -143,8 +156,6 @@ impl StdioSession {
         Ok((
             transport,
             Self {
-                interrupt,
-                deadline,
                 path,
                 child: child_rx,
                 stderr,
@@ -152,46 +163,79 @@ impl StdioSession {
         ))
     }
 
-    pub(crate) fn deadline(&self, duration: Duration) -> Instant {
-        let local = Instant::now() + duration;
-        self.deadline.map_or(local, |deadline| deadline.min(local))
-    }
-
-    pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+    pub(crate) async fn finish<T>(
+        self,
+        result: Result<T>,
+        force: &CancellationToken,
+        redactor: &Redactor,
+    ) -> Result<T> {
         let shutdown = match self.child.await {
-            Ok(mut child) => child
-                .graceful_shutdown()
-                .await
-                .context("could not shut down MCP server"),
+            Ok(mut child) => {
+                tokio::select! {
+                    biased;
+                    _ = force.cancelled() => {
+                        // Kill the process group and reap its leader before the runtime exits.
+                        match child.into_inner() {
+                            Some(mut child) => Box::into_pin(child.kill()).await,
+                            None => Ok(()),
+                        }
+                    }
+                    result = child.graceful_shutdown() => result,
+                }
+                .context("could not shut down MCP server")
+            }
             Err(error) => Err(error).context("could not recover MCP child process"),
         };
         let mut stderr = self.stderr;
-        let (tail, logged) = match timeout(Duration::from_secs(1), &mut stderr).await {
-            Ok(Ok((tail, result))) => (tail, result.context("could not capture server stderr")),
-            Ok(Err(error)) => (
+        let captured = tokio::select! {
+            _ = force.cancelled() => None,
+            result = timeout(Duration::from_secs(1), &mut stderr) => Some(result),
+        };
+        let (tail, logged) = match captured {
+            Some(Ok(Ok((tail, result)))) => {
+                (tail, result.context("could not capture server stderr"))
+            }
+            Some(Ok(Err(error))) => (
                 VecDeque::new(),
                 Err(error).context("could not capture server stderr"),
             ),
-            Err(_) => {
+            Some(Err(_)) => {
                 stderr.abort();
                 (
                     VecDeque::new(),
                     Err(anyhow!("timed out draining server stderr")),
                 )
             }
+            None => {
+                stderr.abort();
+                (VecDeque::new(), Ok(()))
+            }
         };
-        result
-            .and_then(|value| shutdown.and(logged).map(|()| value))
-            .map_err(|error| {
-                let path = self.path;
-                let mut message = format!("{error:#}\n  stderr log: {path}");
-                for line in tail {
-                    message.push_str("\n  ");
-                    message.push_str(&line);
-                }
-                anyhow!(message)
-            })
+        for error in [shutdown, logged].into_iter().filter_map(Result::err) {
+            warn_cleanup(&self.path, redactor, &error);
+        }
+        result.map_err(|error| {
+            let path = self.path;
+            let mut message = format!("{error:#}\n  stderr log: {path}");
+            for line in tail {
+                message.push_str("\n  ");
+                message.push_str(&line);
+            }
+            anyhow!(message)
+        })
     }
+
+    pub(crate) fn warn(&self, redactor: &Redactor, error: &anyhow::Error) {
+        warn_cleanup(&self.path, redactor, error);
+    }
+}
+
+fn warn_cleanup(path: &str, redactor: &Redactor, error: &anyhow::Error) {
+    let message = redactor.redact(format!("{error:#}"));
+    let _ = writeln!(
+        io::stderr().lock(),
+        "warning: {message} (stderr log: {path})"
+    );
 }
 
 struct Log {
@@ -252,12 +296,15 @@ impl Log {
         self,
         stderr: ChildStderr,
         redactor: Redactor,
+        pid: Option<u32>,
     ) -> (VecDeque<String>, io::Result<()>) {
+        let prefix = pid.map_or_else(|| "[pid=-] ".to_owned(), |pid| format!("[pid={pid}] "));
         let mut reader = BufReader::new(stderr);
         let mut tail = VecDeque::new();
         let mut line = Vec::new();
         let mut batch = Vec::new();
         let mut oversized = false;
+        let mut log_result = Ok(());
         let result = async {
             loop {
                 let chunk = reader.fill_buf().await?;
@@ -270,7 +317,7 @@ impl Log {
                         line.extend_from_slice(part);
                     }
                     if part.ends_with(b"\n") {
-                        record_line(&line, oversized, &redactor, &mut batch, &mut tail);
+                        record_line(&line, oversized, &redactor, &prefix, &mut batch, &mut tail);
                         line.clear();
                         oversized = false;
                     }
@@ -278,10 +325,12 @@ impl Log {
                 let read = chunk.len();
                 reader.consume(read);
                 if eof && (!line.is_empty() || oversized) {
-                    record_line(&line, oversized, &redactor, &mut batch, &mut tail);
+                    record_line(&line, oversized, &redactor, &prefix, &mut batch, &mut tail);
                 }
                 if !batch.is_empty() {
-                    self.append(&batch)?;
+                    if log_result.is_ok() {
+                        log_result = self.append(&batch);
+                    }
                     batch.clear();
                 }
                 if eof {
@@ -290,7 +339,7 @@ impl Log {
             }
         }
         .await;
-        (tail, result)
+        (tail, result.and(log_result))
     }
 }
 
@@ -309,6 +358,7 @@ fn record_line(
     bytes: &[u8],
     oversized: bool,
     redactor: &Redactor,
+    prefix: &str,
     batch: &mut Vec<u8>,
     tail: &mut VecDeque<String>,
 ) {
@@ -318,6 +368,7 @@ fn record_line(
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
         redactor.redact(String::from_utf8_lossy(bytes).into_owned())
     };
+    batch.extend_from_slice(prefix.as_bytes());
     batch.extend_from_slice(line.as_bytes());
     batch.push(b'\n');
     if tail.len() == TAIL_LINES {

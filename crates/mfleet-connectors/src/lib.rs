@@ -70,14 +70,14 @@ pub enum Endpoint {
 }
 
 pub struct StdioEndpoint {
-    command: String,
-    args: Vec<String>,
+    pub config: StdioConnector,
     pub cwd: PathBuf,
     env: BTreeMap<String, String>,
     secrets: Vec<String>,
 }
 
 pub struct HttpEndpoint {
+    pub config: HttpConnector,
     pub url: Url,
     pub headers: HashMap<HeaderName, HeaderValue>,
     /// Every secret value as inserted, raw and URL-encoded, so McpClient can
@@ -94,8 +94,8 @@ const URL_VALUE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 impl Connector {
-    pub fn resolve(&self, mut secret: impl FnMut(&str) -> Result<String>) -> Result<Endpoint> {
-        match &self.transport {
+    pub fn resolve(self, mut secret: impl FnMut(&str) -> Result<String>) -> Result<Endpoint> {
+        match self.transport {
             Transport::Http(http) => http.resolve(&self.path, secret).map(Endpoint::Http),
             Transport::Stdio(stdio) => {
                 let mut secrets = Vec::new();
@@ -103,10 +103,6 @@ impl Connector {
                 for (name, value) in &stdio.env {
                     let value = value.render(&mut |key| {
                         let value = secret(key)?;
-                        let encoded = utf8_percent_encode(&value, URL_VALUE).to_string();
-                        if encoded != value {
-                            secrets.push(encoded);
-                        }
                         secrets.push(value.clone());
                         Ok(value)
                     })?;
@@ -127,8 +123,7 @@ impl Connector {
                     }
                 };
                 Ok(Endpoint::Stdio(StdioEndpoint {
-                    command: stdio.command.clone(),
-                    args: stdio.args.clone(),
+                    config: stdio,
                     cwd,
                     env,
                     secrets,
@@ -144,7 +139,7 @@ impl HttpConnector {
     /// adds a `/`, `?`, `&` or `#` to the URL.
     /// Errors name the field, never the resolved value.
     fn resolve(
-        &self,
+        self,
         path: &Path,
         mut secret: impl FnMut(&str) -> Result<String>,
     ) -> Result<HttpEndpoint> {
@@ -211,6 +206,7 @@ impl HttpConnector {
             None => None,
         };
         Ok(HttpEndpoint {
+            config: self,
             url,
             headers,
             secrets,
@@ -456,8 +452,13 @@ fn parse_file(data: &str) -> Result<Transport> {
 
 fn process_literal(value: String, field: &str) -> Result<String> {
     ensure!(
-        !value.contains("${secret:"),
-        "{field} cannot contain secret references"
+        !value.split("${").skip(1).any(|rest| {
+            let reference = rest.split(['}', '{']).next().unwrap_or_default();
+            reference.split_once(':').is_some_and(|(namespace, _)| {
+                !namespace.is_empty() && namespace.chars().all(|c| !c.is_whitespace())
+            })
+        }),
+        "{field} cannot contain references"
     );
     ensure!(!value.contains('\0'), "{field} cannot contain a NUL byte");
     Ok(value)
@@ -584,7 +585,7 @@ mod tests {
     }
 
     fn resolve_http(
-        connector: &Connector,
+        connector: Connector,
         secret: impl FnMut(&str) -> Result<String>,
     ) -> Result<HttpEndpoint> {
         let Endpoint::Http(endpoint) = connector.resolve(secret)? else {
@@ -630,7 +631,7 @@ mod tests {
             panic!("expected a stdio endpoint");
         };
         assert_eq!(endpoint.env["TOKEN"], "prefix-a/b +");
-        assert_eq!(endpoint.secrets, ["a%2Fb%20%2B", "a/b +"]);
+        assert_eq!(endpoint.secrets, ["a/b +"]);
     }
 
     #[test]
@@ -641,14 +642,26 @@ mod tests {
             ("command: fixture\nheaders: {}", "headers and auth"),
             ("command: fixture\nauth: oauth", "headers and auth"),
             ("command: fixture\nauth: null", "headers and auth"),
-            ("command: ${secret:cmd}", "command cannot contain secret"),
+            ("command: ${var:cmd}", "command cannot contain references"),
+            (
+                "command: fixture\nargs: ['${env:arg}']",
+                "args cannot contain references",
+            ),
+            (
+                "command: fixture\ncwd: ${other:dir}",
+                "cwd cannot contain references",
+            ),
+            (
+                "command: ${secret:cmd}",
+                "command cannot contain references",
+            ),
             (
                 "command: fixture\nargs: ['${secret:arg}']",
-                "args cannot contain secret",
+                "args cannot contain references",
             ),
             (
                 "command: fixture\ncwd: ${secret:dir}",
-                "cwd cannot contain secret",
+                "cwd cannot contain references",
             ),
             (
                 "command: fixture\nenv: {'${secret:name}': value}",
@@ -681,7 +694,7 @@ mod tests {
             "Bearer ${secret:token}"
         );
         let mut keys = Vec::new();
-        let endpoint = resolve_http(&connector, |key| {
+        let endpoint = resolve_http(connector, |key| {
             keys.push(key.to_owned());
             Ok(format!("{key}-value"))
         })
@@ -707,7 +720,7 @@ mod tests {
     fn resolves_literal_header_credentials_alongside_secret_references() {
         let data = "type: mcp\nurl: https://example.com/${secret:tenant}/mcp\nheaders:\n  Authorization: Bearer literal-token\n";
         let connector = parse(FILE.into(), data).unwrap();
-        let endpoint = resolve_http(&connector, |_| Ok("resolved-secret".into())).unwrap();
+        let endpoint = resolve_http(connector, |_| Ok("resolved-secret".into())).unwrap();
         assert!(
             endpoint
                 .secrets
@@ -720,7 +733,7 @@ mod tests {
     fn percent_encodes_secrets_in_the_url_but_not_in_headers() {
         let data = "type: mcp\nurl: https://example.com/${secret:a}/mcp?token=${secret:a}&x=1\nheaders:\n  X-Key: ${secret:a}\n";
         let connector = parse(FILE.into(), data).unwrap();
-        let endpoint = resolve_http(&connector, |_| Ok("a/b?c&d#e f+~-._".into())).unwrap();
+        let endpoint = resolve_http(connector, |_| Ok("a/b?c&d#e f+~-._".into())).unwrap();
         let encoded = "a%2Fb%3Fc%26d%23e%20f%2B~-._";
         assert_eq!(
             endpoint.url.as_str(),
@@ -783,9 +796,9 @@ mod tests {
 
     #[test]
     fn checks_urls_with_references_only_after_resolving() {
-        let connector = parse(FILE.into(), "type: mcp\nurl: https://${secret:url}\n").unwrap();
-        assert!(connector.resolve(|_| Ok(String::new())).is_err());
-        assert!(connector.resolve(|_| Ok("example.com".into())).is_ok());
+        let load = || parse(FILE.into(), "type: mcp\nurl: https://${secret:url}\n").unwrap();
+        assert!(load().resolve(|_| Ok(String::new())).is_err());
+        assert!(load().resolve(|_| Ok("example.com".into())).is_ok());
     }
 
     #[test]
@@ -855,7 +868,7 @@ mod tests {
             auth.client_secret.as_ref().unwrap().to_string(),
             "${secret:app.secret}"
         );
-        let endpoint = resolve_http(&connector, |_| Ok("s3cret".into())).unwrap();
+        let endpoint = resolve_http(connector, |_| Ok("s3cret".into())).unwrap();
         let client = endpoint.oauth.unwrap();
         assert_eq!(client.client_id.as_deref(), Some("mfleet-app"));
         assert_eq!(client.client_secret.as_deref(), Some("s3cret"));
