@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
@@ -33,6 +34,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -95,6 +97,13 @@ struct AuthState {
     refresh_tokens_seen: Vec<String>,
     /// The `Authorization` header of the last token request.
     token_auth: Option<String>,
+    /// The PKCE challenge of the login under way, as the browser would bring it.
+    challenge: Option<String>,
+    /// Every authorization code presented to the token endpoint.
+    codes_seen: Vec<String>,
+    advertise_s256: bool,
+    /// The `resource` the protected resource metadata names, if not the MCP URL.
+    resource: Option<String>,
 }
 
 type Shared = Arc<Mutex<AuthState>>;
@@ -123,6 +132,10 @@ async fn serve(connector_auth: &str) -> Fixture {
         registrations: 0,
         refresh_tokens_seen: Vec::new(),
         token_auth: None,
+        challenge: None,
+        codes_seen: Vec::new(),
+        advertise_s256: true,
+        resource: None,
     }));
 
     let service = StreamableHttpService::new(
@@ -187,16 +200,26 @@ async fn require_token(State(auth): State<Shared>, request: Request, next: Next)
 }
 
 async fn resource(State(auth): State<Shared>) -> Json<Value> {
-    let base = auth.lock().unwrap().base.clone();
+    let auth = auth.lock().unwrap();
+    let base = auth.base.clone();
+    let resource = auth.resource.clone().unwrap_or(format!("{base}/mcp"));
     Json(json!({
-        "resource": format!("{base}/mcp"),
+        "resource": resource,
         "authorization_servers": [base],
         "scopes_supported": ["mcp"],
     }))
 }
 
 async fn authorization_server(State(auth): State<Shared>) -> Json<Value> {
-    let base = auth.lock().unwrap().base.clone();
+    let (base, s256) = {
+        let auth = auth.lock().unwrap();
+        (auth.base.clone(), auth.advertise_s256)
+    };
+    let methods = if s256 {
+        vec!["plain", "S256"]
+    } else {
+        vec!["plain"]
+    };
     Json(json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
@@ -204,7 +227,9 @@ async fn authorization_server(State(auth): State<Shared>) -> Json<Value> {
         "registration_endpoint": format!("{base}/register"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
-        "code_challenge_methods_supported": ["S256"],
+        "code_challenge_methods_supported": methods,
+        // Differs from the resource's list; the resource's must win.
+        "scopes_supported": ["mcp", "admin", "offline"],
     }))
 }
 
@@ -234,10 +259,13 @@ async fn token(
     };
     match form["grant_type"].as_str() {
         "authorization_code" => {
-            // The code from the test's redirect, with a PKCE verifier.
-            if form.get("code").map(String::as_str) != Some("the-code")
-                || form.get("code_verifier").is_none_or(String::is_empty)
-            {
+            // The code from the test's redirect, with the verifier for the
+            // login's S256 challenge.
+            let code = form.get("code").cloned().unwrap_or_default();
+            auth.codes_seen.push(code.clone());
+            let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            if code != "the-code" || auth.challenge.take() != Some(challenge) {
                 return invalid_grant();
             }
         }
@@ -327,7 +355,9 @@ fn command(fixture: &Fixture, args: &[&str]) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        // sops would find a .sops.yaml here; see tokens_stay_encrypted_*.
+        .current_dir(fixture.state.path());
     command
 }
 
@@ -351,10 +381,18 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Runs `login`, reads the authorization URL it prints, and pastes the
-/// redirect a browser would end up on.
-async fn login(fixture: &Fixture, code: i32) -> Output {
-    let mut child = command(fixture, &["login", "test"])
+/// A `login` waiting for its redirect, with the authorization URL's query.
+struct PendingLogin {
+    child: tokio::process::Child,
+    stderr: BufReader<tokio::process::ChildStderr>,
+    printed: String,
+    query: HashMap<String, String>,
+}
+
+/// Starts `login`, reads the authorization URL it prints, and hands the PKCE
+/// challenge to the fixture as a browser visit would.
+async fn start_login(fixture: &Fixture, name: &str) -> PendingLogin {
+    let mut child = command(fixture, &["login", name])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -374,22 +412,53 @@ async fn login(fixture: &Fixture, code: i32) -> Output {
     };
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(query["code_challenge_method"], "S256");
-    assert!(!query["code_challenge"].is_empty());
-    assert_eq!(query["scope"], "mcp");
-    let redirect = format!(
-        "{}?code=the-code&state={}\n",
-        query["redirect_uri"], query["state"]
-    );
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"not a url\n").await.unwrap();
-    stdin.write_all(redirect.as_bytes()).await.unwrap();
+    fixture.with(|auth| auth.challenge = Some(query["code_challenge"].clone()));
+    PendingLogin {
+        child,
+        stderr,
+        printed,
+        query,
+    }
+}
 
-    stderr.read_to_string(&mut printed).await.unwrap();
-    let mut output = child.wait_with_output().await.unwrap();
-    output.stderr = printed.into_bytes();
-    assert_eq!(output.status.code(), Some(code), "{output:?}");
-    assert_no_token(&output);
+impl PendingLogin {
+    fn redirect(&self, params: &str) -> String {
+        format!("{}?{params}\n", self.query["redirect_uri"])
+    }
+
+    async fn paste(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn finish(mut self, code: i32) -> Output {
+        self.stderr.read_to_string(&mut self.printed).await.unwrap();
+        let mut output = self.child.wait_with_output().await.unwrap();
+        output.stderr = self.printed.into_bytes();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert_no_token(&output);
+        output
+    }
+}
+
+/// Logs in through the pasted-redirect path, after pasting lines that must
+/// not count: garbage, and a redirect with another login's state.
+async fn login_as(fixture: &Fixture, name: &str, code: i32) -> Output {
+    let mut login = start_login(fixture, name).await;
+    // The resource's scope list wins over the authorization server's.
+    assert_eq!(login.query["scope"], "mcp");
+    login.paste("not a url\n").await;
+    let forged = login.redirect("code=bad-code&state=forged");
+    login.paste(&forged).await;
+    let redirect = login.redirect(&format!("code=the-code&state={}", login.query["state"]));
+    login.paste(&redirect).await;
+    let output = login.finish(code).await;
+    assert!(!fixture.with(|auth| auth.codes_seen.contains(&"bad-code".to_owned())));
     output
+}
+
+async fn login(fixture: &Fixture, code: i32) -> Output {
+    login_as(fixture, "test", code).await
 }
 
 const PAYLOAD: &str = r#"{"message":"hi"}"#;
@@ -411,7 +480,8 @@ async fn login_then_calls_refresh_and_store_rotated_tokens() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("That is not the redirect address"),
+        stderr.contains("That is not the redirect for this login (not a URL")
+            && stderr.contains("state does not match"),
         "{stderr}"
     );
     assert_eq!(fixture.with(|auth| auth.registrations), 1);
@@ -431,7 +501,7 @@ async fn login_then_calls_refresh_and_store_rotated_tokens() {
     let output = run(&fixture, &["show", "test"], 0).await;
     let stdout = text(&output.stdout);
     assert!(
-        stdout.contains("Auth: oauth\nLogin: access token expired, will refresh\nReachable: yes\n"),
+        stdout.contains("Auth: oauth\nLogin: access token due for a refresh, which happens on the next use\nReachable: yes\n"),
         "{stdout}"
     );
     assert!(stdout.contains("echo  Echo a message."), "{stdout}");
@@ -578,9 +648,7 @@ async fn preregistered_client_skips_registration() {
     let output = run(&fixture, &["show", "test"], 0).await;
     let stdout = text(&output.stdout);
     assert!(
-        stdout.contains(
-            "Auth: oauth\n  Client ID: preregistered\n  Client secret: ${secret:app.secret}\n"
-        ),
+        stdout.contains("Auth: oauth\n  Client ID: preregistered\n  Client secret: configured\n"),
         "{stdout}"
     );
     assert_eq!(fixture.with(|auth| auth.token_auth.clone()), Some(basic));
@@ -610,38 +678,54 @@ async fn login_and_logout_need_an_oauth_connector() {
 }
 
 #[tokio::test]
-async fn login_accepts_the_loopback_redirect() {
+async fn login_accepts_the_loopback_redirect_while_stdin_stays_open() {
     let fixture = serve("auth: oauth\n").await;
     if !write_secrets(fixture.config.path(), "unused: x\n") {
         return;
     }
-    let mut child = command(&fixture, &["login", "test"]).spawn().unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
-    let url = loop {
-        let mut line = String::new();
-        assert_ne!(stderr.read_line(&mut line).await.unwrap(), 0);
-        if let Some(url) = line.trim().strip_prefix("http") {
-            break url::Url::parse(&format!("http{url}")).unwrap();
-        }
-    };
-    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
-    let redirect = url::Url::parse(&query["redirect_uri"]).unwrap();
+    let mut login = start_login(&fixture, "test").await;
+    let redirect = url::Url::parse(&login.query["redirect_uri"]).unwrap();
     let address = format!(
         "{}:{}",
         redirect.host_str().unwrap(),
         redirect.port().unwrap()
     );
-    // Requests for other paths, such as a favicon, get a 404.
+    // Other paths, such as a favicon, and another login's state get a 404.
     let other = http_get(&address, "/favicon.ico").await;
     assert!(other.starts_with("HTTP/1.1 404"), "{other}");
-    let path = format!("{}?code=the-code&state={}", redirect.path(), query["state"]);
+    let forged = format!("{}?code=bad-code&state=forged", redirect.path());
+    assert!(
+        http_get(&address, &forged)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    let path = format!(
+        "{}?code=the-code&state={}",
+        redirect.path(),
+        login.query["state"]
+    );
     let answer = http_get(&address, &path).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(answer.ends_with("You can close this tab."), "{answer}");
 
-    let output = child.wait_with_output().await.unwrap();
+    // stdin stays open and idle; mfleet must still exit.
+    let stdin = login.child.stdin.take().unwrap();
+    login
+        .stderr
+        .read_to_string(&mut login.printed)
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        login.child.wait_with_output(),
+    )
+    .await
+    .expect("login waited for stdin after the redirect")
+    .unwrap();
+    drop(stdin);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(text(&output.stdout), "Logged in to test.\n");
+    assert!(!fixture.with(|auth| auth.codes_seen.contains(&"bad-code".to_owned())));
     run(&fixture, &["call", "test", "echo", PAYLOAD], 0).await;
 }
 
@@ -662,28 +746,92 @@ async fn refused_login_reports_the_server_error() {
     if !write_secrets(fixture.config.path(), "unused: x\n") {
         return;
     }
-    let mut child = command(&fixture, &["login", "test"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
-    let mut printed = String::new();
-    while !printed.contains("/authorize?") {
-        assert_ne!(stderr.read_line(&mut printed).await.unwrap(), 0);
-    }
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"http://127.0.0.1:1/callback?error=access_denied\n")
-        .await
-        .unwrap();
-    let mut rest = String::new();
-    stderr.read_to_string(&mut rest).await.unwrap();
-    let status = child.wait().await.unwrap();
-    assert_eq!(status.code(), Some(5), "{rest}");
+    let mut login = start_login(&fixture, "test").await;
+    // A refusal for another login does not end this one.
+    let forged = login.redirect("error=access_denied&state=forged");
+    login.paste(&forged).await;
+    let refusal = login.redirect(&format!(
+        "error=access_denied&state={}",
+        login.query["state"]
+    ));
+    login.paste(&refusal).await;
+    let output = login.finish(5).await;
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("state does not match"), "{stderr}");
     assert!(
-        rest.ends_with("\nerror: the authorization server refused the login (access_denied)\n"),
-        "{rest}"
+        stderr.ends_with(
+            "\nerror: the authorization server refused the login (access_denied)\n  run: mfleet connector login test\n"
+        ),
+        "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn login_requires_s256_and_the_exact_resource_before_registering() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    fixture.with(|auth| auth.advertise_s256 = false);
+    let output = run(&fixture, &["login", "test"], 4).await;
+    assert!(
+        text(&output.stderr).contains("PKCE with S256"),
+        "{output:?}"
+    );
+
+    fixture.with(|auth| {
+        auth.advertise_s256 = true;
+        auth.resource = Some(format!("{}/", auth.base));
+    });
+    let output = run(&fixture, &["login", "test"], 4).await;
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("names the resource"), "{stderr}");
+    assert!(!stderr.contains("/authorize?"), "{stderr}");
+    assert_eq!(fixture.with(|auth| auth.registrations), 0);
+}
+
+#[tokio::test]
+async fn a_login_is_only_used_for_the_url_it_was_granted_for() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    login(&fixture, 0).await;
+    let path = fixture.config.path().join("connectors/test.yml");
+    let original = fs::read_to_string(&path).unwrap();
+    // Same server, another URL: the stored token must not be sent.
+    fs::write(&path, original.replace("127.0.0.1", "localhost")).unwrap();
+    let output = run(&fixture, &["show", "test"], 5).await;
+    assert!(text(&output.stdout).contains("Login: login required"));
+    fs::write(&path, original).unwrap();
+    run(&fixture, &["call", "test", "echo", PAYLOAD], 0).await;
+}
+
+#[tokio::test]
+async fn tokens_stay_encrypted_whatever_the_name_or_sops_config() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    let connectors = fixture.config.path().join("connectors");
+    fs::rename(
+        connectors.join("test.yml"),
+        connectors.join("x_unencrypted.yml"),
+    )
+    .unwrap();
+    // mfleet runs in the state dir, where this config would leave every value
+    // in plaintext if sops read it.
+    fs::write(
+        fixture.state.path().join(".sops.yaml"),
+        "creation_rules:\n  - unencrypted_regex: '.*'\n",
+    )
+    .unwrap();
+    login_as(&fixture, "x_unencrypted", 0).await;
+    let stored = fs::read_to_string(fixture.state.path().join("tokens.sops.yml")).unwrap();
+    assert!(
+        !stored.contains("tok-") && !stored.contains("x_unencrypted"),
+        "{stored}"
+    );
+    assert!(stored.starts_with("data: ENC[AES256_GCM,"), "{stored}");
+    run(&fixture, &["call", "x_unencrypted", "echo", PAYLOAD], 0).await;
 }

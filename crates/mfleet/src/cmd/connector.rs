@@ -13,12 +13,13 @@ use serde_json::Value;
 use mfleet_connectors::{
     Connector, Endpoint,
     mcp::{CallToolResult, ContentBlock, JsonObject, McpClient},
-    oauth::{self, Login, LoginRequired, LoginState, TokenStore},
+    oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
 use mfleet_secrets::Secrets;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::mpsc,
     time::timeout,
 };
 
@@ -156,11 +157,11 @@ fn tokens(target: &Target) -> CliResult<&TokenStore> {
 }
 
 /// Opens the token store, checking first that tokens can be encrypted.
-fn open_tokens(config_dir: &std::path::Path, name: &str) -> Result<TokenStore> {
+fn open_tokens(config_dir: &std::path::Path, name: &str, url: &url::Url) -> Result<TokenStore> {
     let recipients = mfleet_secrets::age_recipients(config_dir)?;
     let state_dir = mfleet_config::state_dir()
         .context("could not resolve the state directory; set MFLEET_STATE_DIR")?;
-    Ok(TokenStore::new(&state_dir, name, recipients))
+    Ok(TokenStore::new(&state_dir, name, url, recipients))
 }
 
 /// Exit 5 with a login hint when the connector needs a login, else exit 4.
@@ -184,7 +185,7 @@ fn load(name: &str) -> CliResult<Target> {
             .resolve(|key| secrets.get(key))
             .code(Failure::Config)?;
         let tokens = match connector.auth {
-            Some(_) => Some(open_tokens(&config_dir, name).code(Failure::Config)?),
+            Some(_) => Some(open_tokens(&config_dir, name, &endpoint.url).code(Failure::Config)?),
             None => None,
         };
         return Ok(Target {
@@ -262,12 +263,15 @@ async fn show(target: &mut Target) -> CliResult<ExitCode> {
         if let Some(client_id) = &auth.client_id {
             writeln!(stdout, "  Client ID: {client_id}").code(Failure::Operation)?;
         }
-        if let Some(secret) = &auth.client_secret {
-            writeln!(stdout, "  Client secret: {secret}").code(Failure::Operation)?;
+        // A secret may be written literally in the file, so never print it.
+        if auth.client_secret.is_some() {
+            writeln!(stdout, "  Client secret: configured").code(Failure::Operation)?;
         }
         let state = match tokens.state().code(Failure::Config)? {
             LoginState::LoggedIn => "logged in".to_owned(),
-            LoginState::Refreshable => "access token expired, will refresh".to_owned(),
+            LoginState::Refreshable => {
+                "access token due for a refresh, which happens on the next use".to_owned()
+            }
             LoginState::LoginRequired => {
                 format!(
                     "login required (run: mfleet connector login {})",
@@ -394,7 +398,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Runs the browser login. The authorization server redirects the browser to
 /// a loopback port; on a host without a browser, the user can paste the
-/// address the browser ended up on instead. Whichever arrives first wins.
+/// address the browser ended up on instead. Only a redirect that belongs to
+/// this login counts, and whichever arrives first wins.
 async fn login(target: &Target) -> CliResult<ExitCode> {
     let tokens = tokens(target)?;
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -402,8 +407,9 @@ async fn login(target: &Target) -> CliResult<ExitCode> {
         .context("could not listen for the login redirect")
         .code(Failure::Operation)?;
     let port = listener.local_addr().code(Failure::Operation)?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let login = Login::start(&target.endpoint, tokens, &redirect_uri)
+    let redirect_uri =
+        url::Url::parse(&format!("http://127.0.0.1:{port}/callback")).code(Failure::Operation)?;
+    let login = Login::start(&target.endpoint, tokens, redirect_uri)
         .await
         .with_context(|| format!("could not start the login to {}", target.connector.url))
         .code(Failure::Connection)?;
@@ -414,32 +420,34 @@ async fn login(target: &Target) -> CliResult<ExitCode> {
         login.url()
     );
     open_browser(login.url());
+    let mut pasted = stdin_lines();
+    let retry = |error: anyhow::Error| {
+        (
+            Failure::Login,
+            anyhow!("{error:#}\n  run: mfleet connector login {}", target.name),
+        )
+    };
     let redirect = timeout(LOGIN_TIMEOUT, async {
         tokio::select! {
-            redirect = wait_for_redirect(&listener, port) => redirect,
-            redirect = read_pasted_redirect() => Ok(redirect),
+            redirect = wait_for_redirect(&listener, &login) => redirect,
+            redirect = read_pasted_redirect(&mut pasted, &login) => Ok(redirect),
         }
     })
     .await
     .map_err(|_| {
-        (
-            Failure::Login,
-            anyhow!(
-                "the login did not finish within {} minutes\n  run: mfleet connector login {}",
-                LOGIN_TIMEOUT.as_secs() / 60,
-                target.name
-            ),
-        )
+        retry(anyhow!(
+            "the login did not finish within {} minutes",
+            LOGIN_TIMEOUT.as_secs() / 60
+        ))
     })?
     .code(Failure::Operation)?;
-    login.finish(&redirect).await.code(Failure::Login)?;
+    login.finish(redirect).await.map_err(retry)?;
     println!("Logged in to {}.", target.name);
     Ok(ExitCode::SUCCESS)
 }
 
-/// Answers requests on the loopback port until one is the OAuth redirect,
-/// and returns its full URL.
-async fn wait_for_redirect(listener: &TcpListener, port: u16) -> Result<String> {
+/// Answers requests on the loopback port until one is this login's redirect.
+async fn wait_for_redirect(listener: &TcpListener, login: &Login) -> Result<Redirect> {
     loop {
         let (mut stream, _) = listener
             .accept()
@@ -455,20 +463,28 @@ async fn wait_for_redirect(listener: &TcpListener, port: u16) -> Result<String> 
             .next()
             .and_then(|line| line.strip_prefix("GET "))
             .and_then(|rest| rest.split(' ').next())
-            .filter(|path| path.starts_with("/callback?"));
-        let (status, body) = match path {
-            Some(_) => ("200 OK", "Login received. You can close this tab."),
-            None => ("404 Not Found", "Not found."),
+            .unwrap_or_default();
+        let redirect = login.accept(&format!("http://127.0.0.1:{}{path}", port_of(listener)));
+        let (status, body) = match &redirect {
+            Ok(_) => ("200 OK", "Login received. You can close this tab."),
+            Err(_) => (
+                "404 Not Found",
+                "This is not the redirect for the running login.",
+            ),
         };
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = stream.write_all(response.as_bytes()).await;
-        if let Some(path) = path {
-            return Ok(format!("http://127.0.0.1:{port}{path}"));
+        if let Ok(redirect) = redirect {
+            return Ok(redirect);
         }
     }
+}
+
+fn port_of(listener: &TcpListener) -> u16 {
+    listener.local_addr().map_or(0, |address| address.port())
 }
 
 async fn read_request_head(stream: &mut tokio::net::TcpStream) -> io::Result<String> {
@@ -484,25 +500,38 @@ async fn read_request_head(stream: &mut tokio::net::TcpStream) -> io::Result<Str
     Ok(String::from_utf8_lossy(&head[..len]).into_owned())
 }
 
-/// Returns the first line on stdin that is a redirect URL. Without one it
-/// never returns, so the loopback redirect can still win.
-async fn read_pasted_redirect() -> String {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line = line.trim();
-        if line.is_empty() {
+/// Reads stdin on its own thread. Tokio cannot cancel a blocking stdin read,
+/// so reading it inside the runtime would keep the process waiting for Enter
+/// after the browser redirect won; a plain thread just ends with the process.
+fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// Returns the first pasted line that is this login's redirect. Without one
+/// it never returns, so the loopback redirect can still win.
+async fn read_pasted_redirect(
+    lines: &mut mpsc::UnboundedReceiver<String>,
+    login: &Login,
+) -> Redirect {
+    while let Some(line) = lines.recv().await {
+        if line.trim().is_empty() {
             continue;
         }
-        let is_redirect = url::Url::parse(line).is_ok_and(|url| {
-            url.query_pairs()
-                .any(|(key, _)| key == "code" || key == "error")
-        });
-        if is_redirect {
-            return line.to_owned();
+        match login.accept(&line) {
+            Ok(redirect) => return redirect,
+            Err(error) => eprintln!(
+                "That is not the redirect for this login ({error:#}). Paste the full URL from the browser's address bar."
+            ),
         }
-        eprintln!(
-            "That is not the redirect address. Paste the full URL from the browser's address bar."
-        );
     }
     std::future::pending().await
 }

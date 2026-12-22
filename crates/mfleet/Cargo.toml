@@ -11,10 +11,12 @@ mfleet-config.workspace = true
 mfleet-connectors.workspace = true
 mfleet-secrets.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 url.workspace = true
 
 [dev-dependencies]
+base64 = "0.22"
+sha2 = "0.10"
 axum = { workspace = true, features = ["form", "json", "query"] }
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 tempfile.workspace = true

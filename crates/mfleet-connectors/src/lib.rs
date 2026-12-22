@@ -284,10 +284,21 @@ fn parse_file(data: &str) -> Result<Parsed> {
                 .transpose()?,
         }),
     };
-    ensure!(
-        auth.is_none() || !names.contains(&http::header::AUTHORIZATION),
-        "auth and an Authorization header cannot be used together"
-    );
+    if auth.is_some() {
+        ensure!(
+            !names.contains(&http::header::AUTHORIZATION),
+            "auth and an Authorization header cannot be used together"
+        );
+        // The URL is the OAuth resource: it is printed in the login URL and
+        // sent to the authorization server, so it must not hold a secret.
+        let literal = url
+            .as_literal()
+            .context("an OAuth connector's URL cannot contain references")?;
+        ensure!(
+            oauth::is_secure(&parse_url(&literal)?),
+            "an OAuth connector needs an HTTPS URL (plain HTTP only to localhost)"
+        );
+    }
     Ok((url, templates, auth))
 }
 
@@ -556,6 +567,31 @@ mod tests {
             &format!("{VALID}auth: oauth\nheaders:\n  X-Team: a\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn oauth_urls_must_be_literal_and_secure() {
+        for (url, expected) in [
+            ("http://mcp.example.com/mcp", Some("needs an HTTPS URL")),
+            (
+                "https://x/mcp?k=${secret:k}",
+                Some("cannot contain references"),
+            ),
+            ("https://x/mcp", None),
+            ("http://127.0.0.1:9/mcp", None),
+        ] {
+            let result = parse(
+                FILE.into(),
+                &format!("type: mcp\nurl: {url}\nauth: oauth\n"),
+            );
+            match expected {
+                Some(expected) => {
+                    let message = format!("{:#}", result.unwrap_err());
+                    assert!(message.contains(expected), "{url}: {message}");
+                }
+                None => assert!(result.is_ok(), "{url}"),
+            }
+        }
     }
 
     #[test]

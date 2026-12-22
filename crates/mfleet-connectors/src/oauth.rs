@@ -2,8 +2,9 @@
 //! token store that rmcp reads and refreshes through.
 //!
 //! Tokens live in one sops-encrypted file in the state directory, keyed by
-//! connector name, together with the authorization server metadata found at
-//! login, so a call needs no discovery requests.
+//! connector name. Each entry records the resource URL it was granted for and
+//! the authorization server metadata found at login, so a call needs no
+//! discovery requests, and a token is never sent to a URL it was not issued for.
 
 use std::{
     error::Error,
@@ -17,7 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use http::{HeaderValue, header::AUTHORIZATION};
 use mfleet_secrets::EncryptedFile;
 use rmcp::transport::auth::{
@@ -25,8 +26,9 @@ use rmcp::transport::auth::{
     AuthorizationRequest, AuthorizationSession, CredentialRefreshGuard, CredentialStore,
     OAuthClientConfig, StoredCredentials,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use url::Url;
+use url::{Host, Url};
 
 use crate::{Endpoint, mcp::Redactor};
 
@@ -49,9 +51,20 @@ impl Error for LoginRequired {}
 #[derive(Debug, PartialEq)]
 pub enum LoginState {
     LoggedIn,
-    /// The access token expired, but a refresh token can renew it.
+    /// The access token expired or expires soon, and a refresh token can renew it.
     Refreshable,
     LoginRequired,
+}
+
+/// Whether OAuth may use this URL: HTTPS, or plain HTTP to this host only.
+pub(crate) fn is_secure(url: &Url) -> bool {
+    match (url.scheme(), url.host()) {
+        ("https", _) => true,
+        ("http", Some(Host::Ipv4(ip))) => ip.is_loopback(),
+        ("http", Some(Host::Ipv6(ip))) => ip.is_loopback(),
+        ("http", Some(Host::Domain(domain))) => domain == "localhost",
+        _ => false,
+    }
 }
 
 /// One connector's entry in the shared token file. Cloning shares the state,
@@ -64,6 +77,8 @@ pub struct TokenStore {
 struct Inner {
     file: EncryptedFile,
     name: String,
+    /// The resource URL tokens must have been granted for.
+    resource: String,
     recipients: Vec<String>,
     /// The decrypted file as last read or written by this process.
     cache: Mutex<Option<Value>>,
@@ -76,13 +91,15 @@ struct Inner {
 }
 
 impl TokenStore {
-    /// `recipients` are the age recipients new versions of the file are
-    /// encrypted for.
-    pub fn new(state_dir: &Path, name: &str, recipients: Vec<String>) -> Self {
+    /// `resource` is the connector's resolved URL; a stored login for any
+    /// other URL counts as no login. `recipients` are the age recipients new
+    /// versions of the file are encrypted for.
+    pub fn new(state_dir: &Path, name: &str, resource: &Url, recipients: Vec<String>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 file: EncryptedFile::new(state_dir.join(TOKENS_FILE)),
                 name: name.to_owned(),
+                resource: resource.to_string(),
                 recipients,
                 cache: Mutex::new(None),
                 metadata: Mutex::new(None),
@@ -94,7 +111,7 @@ impl TokenStore {
 
     pub fn state(&self) -> Result<LoginState> {
         Ok(match self.entry()? {
-            Some(entry) => state_of(&entry["credentials"], now()),
+            Some(entry) => state_of(&entry.credentials()?, now()),
             None => LoginState::LoginRequired,
         })
     }
@@ -120,12 +137,14 @@ impl TokenStore {
         Ok(value)
     }
 
-    fn entry(&self) -> Result<Option<Value>> {
+    /// This connector's entry, if it was granted for the same resource.
+    fn entry(&self) -> Result<Option<Entry>> {
         let file = self.read()?;
-        Ok(file
+        let entry = file
             .get("connectors")
             .and_then(|connectors| connectors.get(&self.inner.name))
-            .cloned())
+            .filter(|entry| entry["resource"].as_str() == Some(self.inner.resource.as_str()));
+        Ok(entry.map(|entry| Entry(entry.clone())))
     }
 
     /// Changes the `connectors` map under the file lock, so a process
@@ -182,26 +201,55 @@ fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Reads the state from stored credentials as rmcp serializes them.
-fn state_of(credentials: &Value, now: u64) -> LoginState {
-    let response = &credentials["token_response"];
-    if response["access_token"].as_str().is_none() {
-        return LoginState::LoginRequired;
+/// A stored entry: `resource`, `metadata`, and rmcp's `credentials`.
+struct Entry(Value);
+
+impl Entry {
+    fn credentials(&self) -> Result<Credentials> {
+        serde_json::from_value(self.0["credentials"].clone())
+            .map_err(|error| anyhow!("stored OAuth credentials are invalid: {error}"))
     }
-    let expires_at = response["expires_in"]
-        .as_u64()
-        .zip(credentials["token_received_at"].as_u64())
-        .map(|(expires_in, received_at)| received_at.saturating_add(expires_in));
-    match expires_at {
-        Some(expires_at) if now >= expires_at => {
-            if response["refresh_token"].as_str().is_some() {
-                LoginState::Refreshable
-            } else {
-                LoginState::LoginRequired
-            }
-        }
-        // Without an expiry the token counts as valid until the server says otherwise.
-        _ => LoginState::LoggedIn,
+}
+
+/// The fields of rmcp's `StoredCredentials` that decide the login state.
+#[derive(Deserialize)]
+struct Credentials {
+    token_response: Option<Tokens>,
+    token_received_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Tokens {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+/// Refresh this many seconds before expiry, or after half the lifetime of a
+/// shorter-lived token: the same window rmcp uses.
+const REFRESH_WINDOW_SECS: u64 = 30;
+
+/// The one policy for both `show` and calls. A token in its refresh window
+/// is refreshed when possible and otherwise used until it expires.
+fn state_of(credentials: &Credentials, now: u64) -> LoginState {
+    let Some(tokens) = &credentials.token_response else {
+        return LoginState::LoginRequired;
+    };
+    // Without an expiry the token counts as valid until the server says otherwise.
+    let (Some(expires_in), Some(received_at)) = (tokens.expires_in, credentials.token_received_at)
+    else {
+        return LoginState::LoggedIn;
+    };
+    let remaining = expires_in.saturating_sub(now.saturating_sub(received_at));
+    let window = REFRESH_WINDOW_SECS.min(expires_in / 2).max(1);
+    if remaining >= window {
+        LoginState::LoggedIn
+    } else if tokens.refresh_token.is_some() {
+        LoginState::Refreshable
+    } else if remaining > 0 {
+        LoginState::LoggedIn
+    } else {
+        LoginState::LoginRequired
     }
 }
 
@@ -227,7 +275,7 @@ impl CredentialStore for TokenStore {
         let Some(entry) = self.entry().map_err(store_error)? else {
             return Ok(None);
         };
-        let credentials = &entry["credentials"];
+        let credentials = &entry.0["credentials"];
         self.remember_tokens(credentials);
         serde_json::from_value(credentials.clone())
             .map(Some)
@@ -244,12 +292,19 @@ impl CredentialStore for TokenStore {
                 .or_else(|| {
                     connectors
                         .get(&self.inner.name)
+                        .filter(|entry| {
+                            entry["resource"].as_str() == Some(self.inner.resource.as_str())
+                        })
                         .map(|entry| entry["metadata"].clone())
                 })
                 .unwrap_or(Value::Null);
             connectors.insert(
                 self.inner.name.clone(),
-                json!({"metadata": metadata, "credentials": credentials}),
+                json!({
+                    "resource": self.inner.resource,
+                    "metadata": metadata,
+                    "credentials": credentials,
+                }),
             );
         })
         .map_err(store_error)
@@ -295,8 +350,21 @@ async fn access_token(endpoint: &Endpoint, store: &TokenStore) -> Result<String>
     let Some(entry) = store.entry()? else {
         return Err(LoginRequired.into());
     };
-    let metadata: AuthorizationMetadata = serde_json::from_value(entry["metadata"].clone())
+    store.remember_tokens(&entry.0["credentials"]);
+    let credentials = entry.credentials()?;
+    match (state_of(&credentials, now()), credentials.token_response) {
+        (LoginState::LoggedIn, Some(tokens)) => Ok(tokens.access_token),
+        (LoginState::Refreshable, _) => refresh(endpoint, store, entry).await,
+        _ => Err(LoginRequired.into()),
+    }
+}
+
+async fn refresh(endpoint: &Endpoint, store: &TokenStore, entry: Entry) -> Result<String> {
+    let metadata: AuthorizationMetadata = serde_json::from_value(entry.0["metadata"].clone())
         .context("stored OAuth metadata is invalid")?;
+    check_metadata(&metadata)?;
+    // The manager's base URL is the `resource` it sends, so it must be the
+    // resource the grant was for; the entry is only used when they match.
     let mut manager = AuthorizationManager::new(endpoint.url.as_str()).await?;
     manager.set_metadata(metadata);
     manager.set_credential_store(store.clone());
@@ -311,31 +379,84 @@ async fn access_token(endpoint: &Endpoint, store: &TokenStore) -> Result<String>
             OAuthClientConfig::new(client_id, endpoint.url.as_str()).with_client_secret(secret),
         )?;
     }
-    match manager.get_access_token().await {
-        Ok(token) => Ok(token),
-        Err(AuthError::AuthorizationRequired) => Err(LoginRequired.into()),
-        Err(error) => Err(anyhow!(error).context("could not refresh the OAuth access token")),
+    match manager.refresh_token().await {
+        Ok(_) => {}
+        Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
+            return Err(LoginRequired.into());
+        }
+        Err(error) => {
+            return Err(anyhow!(error).context("could not refresh the OAuth access token"));
+        }
     }
+    // The refresh saved the new tokens, which the store has cached.
+    let tokens = store
+        .entry()?
+        .context("the refreshed OAuth tokens were not stored")?
+        .credentials()?
+        .token_response
+        .context("the refreshed OAuth tokens were not stored")?;
+    Ok(tokens.access_token)
+}
+
+/// Refuses an authorization server that does not advertise PKCE with S256,
+/// or whose endpoints would carry codes, tokens or secrets in cleartext.
+fn check_metadata(metadata: &AuthorizationMetadata) -> Result<()> {
+    let s256 = metadata
+        .code_challenge_methods_supported
+        .as_ref()
+        .is_some_and(|methods| methods.iter().any(|method| method == "S256"));
+    ensure!(
+        s256,
+        "the authorization server does not advertise PKCE with S256, which mfleet requires"
+    );
+    let endpoints = [
+        Some(&metadata.authorization_endpoint),
+        Some(&metadata.token_endpoint),
+        metadata.registration_endpoint.as_ref(),
+    ];
+    for endpoint in endpoints.into_iter().flatten() {
+        let url = Url::parse(endpoint)
+            .with_context(|| format!("invalid authorization server endpoint {endpoint}"))?;
+        ensure!(
+            is_secure(&url),
+            "the authorization server endpoint {endpoint} does not use HTTPS"
+        );
+    }
+    Ok(())
 }
 
 /// A login in progress: the user visits [`Login::url`], and the authorization
-/// server redirects back with a code that [`Login::finish`] exchanges for tokens.
+/// server redirects back to the redirect URI. [`Login::accept`] checks a
+/// candidate redirect, and [`Login::finish`] exchanges its code for tokens.
 pub struct Login {
     session: AuthorizationSession,
     redactor: Redactor,
+    redirect_uri: Url,
+    state: String,
+    issuer: Option<String>,
+}
+
+/// A redirect that [`Login::accept`] verified belongs to this login.
+pub enum Redirect {
+    Code(AuthorizationCallback),
+    /// The authorization server refused, with this message.
+    Refused(String),
 }
 
 impl Login {
-    /// Discovers the authorization server, registers mfleet as a client unless
-    /// the connector names one, and builds the authorization URL with PKCE.
-    pub async fn start(
-        endpoint: &Endpoint,
-        store: &TokenStore,
-        redirect_uri: &str,
-    ) -> Result<Self> {
+    /// Discovers the authorization server, checks it, registers mfleet as a
+    /// client unless the connector names one, and builds the authorization
+    /// URL with PKCE. `redirect_uri` must be a loopback URL.
+    pub async fn start(endpoint: &Endpoint, store: &TokenStore, redirect_uri: Url) -> Result<Self> {
         let redactor = Redactor::new(&endpoint.secrets);
-        match Self::start_session(endpoint, store, redirect_uri).await {
-            Ok(session) => Ok(Self { session, redactor }),
+        match Self::start_session(endpoint, store, &redirect_uri).await {
+            Ok((session, state, issuer)) => Ok(Self {
+                session,
+                redactor,
+                redirect_uri,
+                state,
+                issuer,
+            }),
             Err(error) => Err(redactor.error(error)),
         }
     }
@@ -343,18 +464,34 @@ impl Login {
     async fn start_session(
         endpoint: &Endpoint,
         store: &TokenStore,
-        redirect_uri: &str,
-    ) -> Result<AuthorizationSession> {
+        redirect_uri: &Url,
+    ) -> Result<(AuthorizationSession, String, Option<String>)> {
+        ensure!(
+            is_secure(&endpoint.url),
+            "OAuth needs an HTTPS URL, not {}",
+            endpoint.url
+        );
         let mut manager = AuthorizationManager::new(endpoint.url.as_str()).await?;
         let metadata = manager
             .resolve_metadata()
             .await
             .context("could not discover the authorization server")?
             .metadata;
+        check_metadata(&metadata)?;
+        let issuer = metadata.issuer.clone();
         *store.inner.metadata.lock().unwrap() = Some(serde_json::to_value(&metadata)?);
         manager.set_metadata(metadata);
+
+        // rmcp keeps the discovered resource to itself but puts it in every
+        // authorization URL, so a throwaway URL shows it before registering.
+        manager.configure_client_id("mfleet-resource-check")?;
+        let probe = Url::parse(&manager.get_authorization_url(&[]).await?)?;
+        check_resource(&probe, &endpoint.url)?;
+
         manager.set_credential_store(store.clone());
-        let mut request = AuthorizationRequest::new(redirect_uri).with_client_name("mfleet");
+        let mut request = AuthorizationRequest::new(redirect_uri.as_str())
+            .with_client_name("mfleet")
+            .with_initial_scope_selection();
         if let Some(client) = &endpoint.oauth
             && let Some(client_id) = &client.client_id
         {
@@ -363,110 +500,286 @@ impl Login {
                 request = request.with_client_secret(secret);
             }
         }
-        AuthorizationSession::new(manager, request)
+        let session = AuthorizationSession::new(manager, request)
             .await
-            .map_err(|(_, error)| anyhow!(error))
+            .map_err(|(_, error)| anyhow!(error))?;
+        let url = Url::parse(session.get_authorization_url())?;
+        let state = query(&url, "state").context("the authorization URL has no state")?;
+        Ok((session, state, issuer))
     }
 
     pub fn url(&self) -> &str {
         self.session.get_authorization_url()
     }
 
-    /// Exchanges the code in the redirect URL for tokens and stores them.
-    pub async fn finish(self, redirect_url: &str) -> Result<()> {
-        let result = async {
-            let callback = parse_redirect(redirect_url)?;
-            self.session
-                .handle_callback_with_issuer(
-                    &callback.code,
-                    &callback.csrf_token,
-                    callback.issuer.as_deref(),
-                )
-                .await
-                .context("could not exchange the authorization code for tokens")?;
-            Ok(())
-        }
-        .await;
-        result.map_err(|error| self.redactor.error(error))
+    /// Accepts `candidate` only when it is a redirect for this login: the
+    /// redirect URI with this login's `state`, and the expected `iss` if it
+    /// has one. A refusal is accepted only under the same checks.
+    pub fn accept(&self, candidate: &str) -> Result<Redirect> {
+        check_redirect(
+            candidate,
+            &self.redirect_uri,
+            &self.state,
+            self.issuer.as_deref(),
+        )
+    }
+
+    /// Exchanges the code for tokens and stores them.
+    pub async fn finish(self, redirect: Redirect) -> Result<()> {
+        let callback = match redirect {
+            Redirect::Code(callback) => callback,
+            Redirect::Refused(message) => bail!(message),
+        };
+        self.session
+            .handle_callback_with_issuer(
+                &callback.code,
+                &callback.csrf_token,
+                callback.issuer.as_deref(),
+            )
+            .await
+            .context("could not exchange the authorization code for tokens")
+            .map(drop)
+            .map_err(|error| self.redactor.error(error))
     }
 }
 
-/// Parses the URL the authorization server redirected to, reporting an
-/// `error` it sent instead of a code.
-pub fn parse_redirect(redirect_url: &str) -> Result<AuthorizationCallback> {
-    let url = Url::parse(redirect_url.trim()).context("not a URL")?;
-    if let Some((_, error)) = url.query_pairs().find(|(key, _)| key == "error") {
-        let description = url
-            .query_pairs()
-            .find(|(key, _)| key == "error_description")
-            .map(|(_, text)| format!(": {text}"))
-            .unwrap_or_default();
-        bail!("the authorization server refused the login ({error}{description})");
+fn check_redirect(
+    candidate: &str,
+    redirect_uri: &Url,
+    state: &str,
+    issuer: Option<&str>,
+) -> Result<Redirect> {
+    let url = Url::parse(candidate.trim()).context("not a URL")?;
+    let base_matches = url.scheme() == redirect_uri.scheme()
+        && url.host() == redirect_uri.host()
+        && url.port_or_known_default() == redirect_uri.port_or_known_default()
+        && url.path() == redirect_uri.path();
+    ensure!(base_matches, "not the redirect address {redirect_uri}");
+    ensure!(
+        query(&url, "state").as_deref() == Some(state),
+        "the redirect is for another login (its state does not match)"
+    );
+    if let (Some(received), Some(expected)) = (query(&url, "iss"), issuer) {
+        ensure!(
+            received == expected,
+            "the redirect names another authorization server ({received})"
+        );
     }
-    Ok(AuthorizationCallback::from_redirect_url(url.as_str())?)
+    if let Some(error) = query(&url, "error") {
+        let description = query(&url, "error_description")
+            .map(|text| format!(": {text}"))
+            .unwrap_or_default();
+        return Ok(Redirect::Refused(format!(
+            "the authorization server refused the login ({error}{description})"
+        )));
+    }
+    Ok(Redirect::Code(AuthorizationCallback::from_redirect_url(
+        url.as_str(),
+    )?))
+}
+
+fn query(url: &Url, key: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// RFC 9728: the resource in the server's metadata, which rmcp sends as
+/// `resource`, must be exactly the URL mfleet connects to.
+fn check_resource(authorization_url: &Url, endpoint: &Url) -> Result<()> {
+    let resource = query(authorization_url, "resource");
+    ensure!(
+        resource.as_deref() == Some(endpoint.as_str()),
+        "the server's protected resource metadata names the resource {}, not {endpoint}",
+        resource.as_deref().unwrap_or("(none)")
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn credentials(response: Value, received_at: u64) -> Value {
-        json!({"client_id": "c", "token_response": response, "token_received_at": received_at})
-    }
-
-    #[test]
-    fn state_follows_expiry_and_refresh_token() {
-        let valid = json!({"access_token": "a", "token_type": "bearer", "expires_in": 60});
-        assert_eq!(
-            state_of(&credentials(valid.clone(), 1000), 1059),
-            LoginState::LoggedIn
-        );
-        assert_eq!(
-            state_of(&credentials(valid, 1000), 1060),
-            LoginState::LoginRequired
-        );
-        let refreshable = json!({"access_token": "a", "token_type": "bearer", "expires_in": 60, "refresh_token": "r"});
-        assert_eq!(
-            state_of(&credentials(refreshable, 1000), 1060),
-            LoginState::Refreshable
-        );
-        let no_expiry = json!({"access_token": "a", "token_type": "bearer"});
-        assert_eq!(
-            state_of(&credentials(no_expiry, 1000), u64::MAX),
-            LoginState::LoggedIn
-        );
-        assert_eq!(
-            state_of(&credentials(Value::Null, 0), 0),
-            LoginState::LoginRequired
-        );
-    }
-
-    #[test]
-    fn redirect_errors_are_reported() {
-        let error = parse_redirect(
-            "http://127.0.0.1:1/callback?error=access_denied&error_description=No+thanks",
+    fn state(tokens: Value, received_at: Option<u64>, now: u64) -> LoginState {
+        let credentials: Credentials = serde_json::from_value(
+            json!({"client_id": "c", "token_response": tokens, "token_received_at": received_at}),
         )
-        .unwrap_err();
+        .unwrap();
+        state_of(&credentials, now)
+    }
+
+    #[test]
+    fn refreshes_within_rmcps_window_and_keeps_valid_tokens() {
+        let token = |refresh: Option<&str>, expires_in: u64| json!({"access_token": "a", "token_type": "bearer", "expires_in": expires_in, "refresh_token": refresh});
+        let with_refresh = token(Some("r"), 3600);
+        let without_refresh = token(None, 3600);
+        use LoginState::*;
+        for (tokens, now, expected) in [
+            // Under 30 s before expiry the token is due for a refresh.
+            (&with_refresh, 1000 + 3570, LoggedIn),
+            (&with_refresh, 1000 + 3571, Refreshable),
+            (&with_refresh, 1000 + 9999, Refreshable),
+            // Without a refresh token it is used until it expires.
+            (&without_refresh, 1000 + 3599, LoggedIn),
+            (&without_refresh, 1000 + 3600, LoginRequired),
+        ] {
+            assert_eq!(state(tokens.clone(), Some(1000), now), expected, "{now}");
+        }
+        // Short-lived tokens refresh after half their lifetime.
+        assert_eq!(state(token(Some("r"), 20), Some(0), 9), LoggedIn);
+        assert_eq!(state(token(Some("r"), 20), Some(0), 11), Refreshable);
+        assert_eq!(state(token(Some("r"), 0), Some(0), 0), Refreshable);
+        // A token without an expiry stays valid; no token means no login.
+        let no_expiry = json!({"access_token": "a", "token_type": "bearer"});
+        assert_eq!(state(no_expiry, Some(0), u64::MAX), LoggedIn);
+        assert_eq!(state(Value::Null, None, 0), LoginRequired);
+    }
+
+    #[test]
+    fn only_https_or_loopback_http_is_secure() {
+        for (url, secure) in [
+            ("https://mcp.example.com/mcp", true),
+            ("http://127.0.0.1:8080/mcp", true),
+            ("http://[::1]/mcp", true),
+            ("http://localhost/mcp", true),
+            ("http://mcp.example.com/mcp", false),
+            ("http://10.0.0.1/mcp", false),
+            ("ftp://127.0.0.1/", false),
+        ] {
+            assert_eq!(is_secure(&Url::parse(url).unwrap()), secure, "{url}");
+        }
+    }
+
+    fn metadata(methods: Option<&[&str]>, token_endpoint: &str) -> AuthorizationMetadata {
+        serde_json::from_value(json!({
+            "authorization_endpoint": "https://as.example.com/authorize",
+            "token_endpoint": token_endpoint,
+            "registration_endpoint": "https://as.example.com/register",
+            "code_challenge_methods_supported": methods,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn metadata_needs_s256_and_https_endpoints() {
+        let token = "https://as.example.com/token";
+        check_metadata(&metadata(Some(&["plain", "S256"]), token)).unwrap();
+        for (metadata, expected) in [
+            (metadata(None, token), "S256"),
+            (metadata(Some(&["plain"]), token), "S256"),
+            (
+                metadata(Some(&["S256"]), "http://as.example.com/token"),
+                "does not use HTTPS",
+            ),
+        ] {
+            let error = check_metadata(&metadata).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn resource_must_match_exactly() {
+        let endpoint = Url::parse("https://mcp.example.com/mcp").unwrap();
+        let url = |resource: &str| {
+            Url::parse_with_params("https://as.example.com/authorize", [("resource", resource)])
+                .unwrap()
+        };
+        check_resource(&url("https://mcp.example.com/mcp"), &endpoint).unwrap();
+        for resource in [
+            "https://mcp.example.com/",
+            "https://mcp.example.com/mcp?x=1",
+            "https://mcp.example.com/mcp/",
+        ] {
+            assert!(
+                check_resource(&url(resource), &endpoint).is_err(),
+                "{resource}"
+            );
+        }
+        let none = Url::parse("https://as.example.com/authorize").unwrap();
+        assert!(check_resource(&none, &endpoint).is_err());
+    }
+
+    #[test]
+    fn accepts_only_this_logins_redirect() {
+        let redirect_uri = Url::parse("http://127.0.0.1:4000/callback").unwrap();
+        let check = |candidate: &str| {
+            check_redirect(
+                candidate,
+                &redirect_uri,
+                "s1",
+                Some("https://as.example.com"),
+            )
+        };
+        let Redirect::Code(callback) =
+            check(" http://127.0.0.1:4000/callback?code=c&state=s1\n").unwrap()
+        else {
+            panic!("expected a code");
+        };
+        assert_eq!(callback.code, "c");
+        assert!(matches!(
+            check("http://127.0.0.1:4000/callback?code=c&state=s1&iss=https://as.example.com"),
+            Ok(Redirect::Code(_))
+        ));
+        let Redirect::Refused(message) = check(
+            "http://127.0.0.1:4000/callback?error=access_denied&error_description=No+thanks&state=s1",
+        )
+        .unwrap() else {
+            panic!("expected a refusal");
+        };
         assert_eq!(
-            error.to_string(),
+            message,
             "the authorization server refused the login (access_denied: No thanks)"
         );
-        let callback = parse_redirect(" http://127.0.0.1:1/callback?code=c&state=s\n").unwrap();
-        assert_eq!(
-            (callback.code.as_str(), callback.csrf_token.as_str()),
-            ("c", "s")
-        );
-        assert!(parse_redirect("http://127.0.0.1:1/callback?state=s").is_err());
-        assert!(parse_redirect("code=c").is_err());
+        for (candidate, expected) in [
+            ("code=c", "not a URL"),
+            (
+                "http://127.0.0.1:4001/callback?code=c&state=s1",
+                "not the redirect address",
+            ),
+            (
+                "http://localhost:4000/callback?code=c&state=s1",
+                "not the redirect address",
+            ),
+            (
+                "https://127.0.0.1:4000/callback?code=c&state=s1",
+                "not the redirect address",
+            ),
+            (
+                "http://127.0.0.1:4000/other?code=c&state=s1",
+                "not the redirect address",
+            ),
+            (
+                "http://127.0.0.1:4000/callback?code=c&state=s2",
+                "state does not match",
+            ),
+            (
+                "http://127.0.0.1:4000/callback?code=c",
+                "state does not match",
+            ),
+            // A refusal must pass the same checks.
+            (
+                "http://127.0.0.1:4000/callback?error=access_denied",
+                "state does not match",
+            ),
+            (
+                "http://127.0.0.1:4000/callback?code=c&state=s1&iss=https://evil.example",
+                "another authorization server",
+            ),
+            ("http://127.0.0.1:4000/callback?state=s1", "missing code"),
+        ] {
+            let error = match check(candidate) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("{candidate} was accepted"),
+            };
+            assert!(error.contains(expected), "{candidate}: {error}");
+        }
     }
 
     #[test]
     fn remembers_each_token_once() {
-        let store = TokenStore::new(Path::new("/nonexistent"), "x", Vec::new());
-        let credentials = credentials(
-            json!({"access_token": "a", "refresh_token": "r", "token_type": "bearer"}),
-            0,
-        );
+        let url = Url::parse("https://mcp.example.com/mcp").unwrap();
+        let store = TokenStore::new(Path::new("/nonexistent"), "x", &url, Vec::new());
+        let credentials = json!({"token_response": {"access_token": "a", "refresh_token": "r"}});
         store.remember_tokens(&credentials);
         store.remember_tokens(&credentials);
         assert_eq!(store.tokens(), ["a", "r"]);
