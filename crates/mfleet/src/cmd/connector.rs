@@ -313,7 +313,14 @@ impl Target {
         };
         result.map_err(|(kind, error)| {
             let error = match prerequisites_for(&self.metadata, &error) {
-                Some(text) => anyhow!("{error:#}\nPrerequisites:\n{text}"),
+                Some(text) => {
+                    let mut message = format!("{error:#}\n  Prerequisites:");
+                    for line in text.trim_end_matches(['\r', '\n']).lines() {
+                        message.push_str("\n  ");
+                        message.push_str(line);
+                    }
+                    anyhow!(message)
+                }
                 None => error,
             };
             (kind, error)

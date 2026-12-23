@@ -47,7 +47,9 @@ const ESSAY: &str = "Writes a very long single sentence of documentation without
 const MESSAGE: &str = "  hello\nworld  ";
 const PREREQUISITES: &str = "Install the fixture.\nPrepare the workspace.";
 const SETUP_METADATA: &str =
-    "metadata:\n  prerequisites: |-\n    Install the fixture.\n    Prepare the workspace.\n";
+    "metadata:\n  prerequisites: |\n    Install the fixture.\n    Prepare the workspace.\n";
+const PREREQUISITES_ERROR: &str =
+    "\n  Prerequisites:\n  Install the fixture.\n  Prepare the workspace.\n";
 
 fn write_connector(config: &Path, name: &str, yaml: &str) {
     let dir = config.join("connectors");
@@ -1200,10 +1202,9 @@ async fn unreachable_connector_adds_prerequisites_to_errors_and_a_command_to_sea
     assert!(String::from_utf8_lossy(&output.stdout).contains(
         "Metadata: source, prerequisites (mfleet connector show offline --metadata=full)\n"
     ));
-    let suffix = format!("\nPrerequisites:\n{PREREQUISITES}\n");
-    assert!(String::from_utf8_lossy(&output.stderr).ends_with(&suffix));
+    assert!(String::from_utf8_lossy(&output.stderr).ends_with(PREREQUISITES_ERROR));
     let output = run(&config, &["call", "offline", "echo", PAYLOAD], None, 4).await;
-    assert!(String::from_utf8_lossy(&output.stderr).ends_with(&suffix));
+    assert!(String::from_utf8_lossy(&output.stderr).ends_with(PREREQUISITES_ERROR));
     let output = run(&config, &["search", "echo"], None, 4).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("    Check: mfleet connector show offline --metadata=prerequisites\n"));
@@ -1225,6 +1226,38 @@ async fn unreachable_connector_adds_prerequisites_to_errors_and_a_command_to_sea
 }
 
 #[tokio::test]
+async fn http_server_closing_during_discovery_adds_prerequisites() {
+    // The transport accepts the POST, then closes because there's no MCP response.
+    let app = fixture_app().layer(middleware::from_fn(|_: Request, _: Next| async {
+        StatusCode::ACCEPTED
+    }));
+    let config = serve_app(app).await;
+    add_to_connector(&config, SETUP_METADATA);
+    let output = run(&config, &["show", "test"], None, 4).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("connection closed:"), "{stderr}");
+    assert!(stderr.ends_with(PREREQUISITES_ERROR), "{stderr}");
+}
+
+#[tokio::test]
+async fn http_discovery_timeout_adds_prerequisites() {
+    let app = fixture_app().layer(middleware::from_fn(|_: Request, _: Next| {
+        std::future::pending::<StatusCode>()
+    }));
+    let config = serve_app(app).await;
+    add_to_connector(&config, SETUP_METADATA);
+    let output = timeout(
+        Duration::from_secs(25),
+        run(&config, &["show", "test"], None, 4),
+    )
+    .await
+    .expect("mfleet did not time out during HTTP discovery");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("/mcp: timed out\n"), "{stderr}");
+    assert!(stderr.ends_with(PREREQUISITES_ERROR), "{stderr}");
+}
+
+#[tokio::test]
 async fn transport_failure_after_connection_adds_prerequisites() {
     let app = fixture_app().layer(middleware::from_fn(|request: Request, next: Next| async {
         let (parts, body) = request.into_parts();
@@ -1240,10 +1273,7 @@ async fn transport_failure_after_connection_adds_prerequisites() {
         let output = run(&config, args, None, 4).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("503"), "{stderr}");
-        assert!(
-            stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")),
-            "{stderr}"
-        );
+        assert!(stderr.ends_with(PREREQUISITES_ERROR), "{stderr}");
     }
 }
 
@@ -1679,10 +1709,7 @@ async fn stdio_failure_reports_redacted_stderr_for_initialization_and_tool_calls
             "{stderr}"
         );
         assert!(!stderr.contains(STDIO_TOKEN), "{stderr}");
-        assert!(
-            stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")),
-            "{stderr}"
-        );
+        assert!(stderr.ends_with(PREREQUISITES_ERROR), "{stderr}");
     }
 }
 
@@ -1724,7 +1751,7 @@ async fn missing_command_with_prerequisites_has_a_copyable_search_fix() {
     let output = run(&config, &["call", name, "echo", PAYLOAD], None, 3).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("command not found"));
-    assert!(stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")));
+    assert!(stderr.ends_with(PREREQUISITES_ERROR));
     let output = run(&config, &["search", "echo", "--json"], None, 3).await;
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
@@ -1779,10 +1806,7 @@ async fn stdio_unusable_working_directory_is_a_config_error() {
         "{stderr}"
     );
     assert!(stderr.contains(cwd.to_str().unwrap()), "{stderr}");
-    assert!(
-        stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")),
-        "{stderr}"
-    );
+    assert!(stderr.ends_with(PREREQUISITES_ERROR), "{stderr}");
     assert!(
         String::from_utf8_lossy(&output.stdout)
             .contains("Metadata: prerequisites (mfleet connector show bad-cwd --metadata=full)\n")

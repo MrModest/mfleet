@@ -37,9 +37,41 @@ impl fmt::Display for ServerUnavailable {
 
 impl std::error::Error for ServerUnavailable {}
 
-impl ServerUnavailable {
-    fn wrap(error: anyhow::Error) -> anyhow::Error {
-        Self(format!("{error:#}")).into()
+fn mark_unavailable(error: anyhow::Error, unavailable: bool) -> anyhow::Error {
+    if unavailable {
+        ServerUnavailable(format!("{error:#}")).into()
+    } else {
+        error
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Discovery,
+    Tool,
+}
+
+impl RequestKind {
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Discovery => DISCOVERY_TIMEOUT,
+            Self::Tool => TOOL_TIMEOUT,
+        }
+    }
+
+    fn elapsed_error(self, error: anyhow::Error) -> anyhow::Error {
+        let unavailable =
+            matches!(self, Self::Discovery) && error.is::<tokio::time::error::Elapsed>();
+        mark_unavailable(error, unavailable)
+    }
+
+    fn service_unavailable(self, error: &ServiceError, status: Option<u16>) -> bool {
+        match error {
+            ServiceError::TransportSend(_) => status.is_none(),
+            ServiceError::TransportClosed => true,
+            ServiceError::Timeout { .. } => matches!(self, Self::Discovery),
+            _ => false,
+        }
     }
 }
 
@@ -102,7 +134,7 @@ impl McpClient {
         };
         let service = match timeout(DISCOVERY_TIMEOUT, ().serve(transport))
             .await
-            .map_err(|_| ServerUnavailable::wrap(failed(anyhow!("timed out"))))?
+            .map_err(|_| mark_unavailable(failed(anyhow!("timed out")), true))?
         {
             Ok(service) => service,
             Err(error) => {
@@ -111,14 +143,10 @@ impl McpClient {
                         let status = rejected_status(&error);
                         let cause = anyhow!(transport_cause(&error));
                         let error = failed(with_credentials_hint(status, oauth, cause));
-                        if status.is_none() {
-                            ServerUnavailable::wrap(error)
-                        } else {
-                            error
-                        }
+                        mark_unavailable(error, status.is_none())
                     }
                     error @ ClientInitializeError::ConnectionClosed(_) => {
-                        ServerUnavailable::wrap(failed(error.into()))
+                        mark_unavailable(failed(error.into()), true)
                     }
                     error => failed(error.into()),
                 };
@@ -176,11 +204,7 @@ impl McpClient {
                     endpoint.config.command
                 ));
                 let error = redactor.error(error);
-                let error = if unavailable {
-                    ServerUnavailable::wrap(error)
-                } else {
-                    error
-                };
+                let error = mark_unavailable(error, unavailable);
                 stdio
                     .finish(Err(error), &requests.shutdown.force, &redactor)
                     .await
@@ -190,26 +214,20 @@ impl McpClient {
 
     async fn request<T>(
         &self,
-        duration: Duration,
+        kind: RequestKind,
         request: impl std::future::Future<Output = Result<T, ServiceError>>,
         failure: &'static str,
         elapsed: &'static str,
     ) -> Result<T> {
         wait_for_reply(
             self.stdio.as_ref().map(|(_, requests)| requests),
-            duration,
+            kind.timeout(),
             request,
             elapsed,
         )
         .await
-        .map_err(|error| {
-            if error.is::<tokio::time::error::Elapsed>() {
-                ServerUnavailable::wrap(error)
-            } else {
-                error
-            }
-        })?
-        .map_err(|error| self.service_error(error, failure))
+        .map_err(|error| kind.elapsed_error(error))?
+        .map_err(|error| self.service_error(error, failure, kind))
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
@@ -223,7 +241,7 @@ impl McpClient {
         }
         let tools = self
             .request(
-                DISCOVERY_TIMEOUT,
+                RequestKind::Discovery,
                 self.service.list_all_tools(),
                 "could not list MCP tools",
                 "timed out listing MCP tools",
@@ -237,7 +255,7 @@ impl McpClient {
         let peer = self.service.peer();
         let result = self
             .request(
-                TOOL_TIMEOUT,
+                RequestKind::Tool,
                 peer.call_tool(request),
                 "MCP tool request failed",
                 "timed out waiting for the MCP tool",
@@ -269,23 +287,20 @@ impl McpClient {
         }
     }
 
-    fn service_error(&self, error: ServiceError, context: &'static str) -> anyhow::Error {
+    fn service_error(
+        &self,
+        error: ServiceError,
+        context: &'static str,
+        kind: RequestKind,
+    ) -> anyhow::Error {
         let status = match &error {
             ServiceError::TransportSend(error) => rejected_status(error),
             _ => None,
         };
-        let unavailable = match &error {
-            ServiceError::TransportSend(_) => status.is_none(),
-            ServiceError::TransportClosed | ServiceError::Timeout { .. } => true,
-            _ => false,
-        };
+        let unavailable = kind.service_unavailable(&error, status);
         let error = with_credentials_hint(status, self.oauth, error.into());
         let error = self.redactor.error(error.context(context));
-        if unavailable {
-            ServerUnavailable::wrap(error)
-        } else {
-            error
-        }
+        mark_unavailable(error, unavailable)
     }
 }
 
@@ -469,6 +484,28 @@ mod tests {
 
     fn redactor() -> Redactor {
         Redactor::new(&["tok".into(), "tok%2Fen".into(), String::new()])
+    }
+
+    #[tokio::test]
+    async fn only_discovery_timeouts_mark_the_server_unavailable() {
+        for (kind, expected) in [(RequestKind::Discovery, true), (RequestKind::Tool, false)] {
+            let error = wait_for_reply(
+                None,
+                Duration::ZERO,
+                std::future::pending::<()>(),
+                "request timed out",
+            )
+            .await
+            .unwrap_err();
+            let error = kind.elapsed_error(error);
+            assert_eq!(error.is::<ServerUnavailable>(), expected);
+            assert!(format!("{error:#}").starts_with("request timed out"));
+            let sdk_timeout = ServiceError::Timeout {
+                timeout: kind.timeout(),
+            };
+            assert_eq!(kind.service_unavailable(&sdk_timeout, None), expected);
+            assert!(kind.service_unavailable(&ServiceError::TransportClosed, None));
+        }
     }
 
     #[test]
