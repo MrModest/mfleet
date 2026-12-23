@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, error::Error as _, future::Future, path::Path, time::Duration};
+use std::{cmp::Reverse, error::Error as _, fmt, future::Future, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::{
@@ -24,6 +24,24 @@ pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A lost or unavailable MCP transport. The message is already redacted.
+#[derive(Debug)]
+pub struct ServerUnavailable(pub(crate) String);
+
+impl fmt::Display for ServerUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServerUnavailable {}
+
+impl ServerUnavailable {
+    fn wrap(error: anyhow::Error) -> anyhow::Error {
+        Self(format!("{error:#}")).into()
+    }
+}
 
 /// A connected MCP server. Nothing it returns, neither errors nor the server's
 /// replies, contains a secret value from the endpoint: those are replaced with
@@ -84,17 +102,27 @@ impl McpClient {
         };
         let service = match timeout(DISCOVERY_TIMEOUT, ().serve(transport))
             .await
-            .map_err(|_| failed(anyhow!("timed out")))?
+            .map_err(|_| ServerUnavailable::wrap(failed(anyhow!("timed out"))))?
         {
             Ok(service) => service,
             Err(error) => {
-                let (status, cause) = match error {
+                let error = match error {
                     ClientInitializeError::TransportError { error, .. } => {
-                        (rejected_status(&error), anyhow!(transport_cause(&error)))
+                        let status = rejected_status(&error);
+                        let cause = anyhow!(transport_cause(&error));
+                        let error = failed(with_credentials_hint(status, oauth, cause));
+                        if status.is_none() {
+                            ServerUnavailable::wrap(error)
+                        } else {
+                            error
+                        }
                     }
-                    error => (None, error.into()),
+                    error @ ClientInitializeError::ConnectionClosed(_) => {
+                        ServerUnavailable::wrap(failed(error.into()))
+                    }
+                    error => failed(error.into()),
                 };
-                return Err(failed(with_credentials_hint(status, oauth, cause)));
+                return Err(error);
             }
         };
         Ok(Self {
@@ -133,16 +161,28 @@ impl McpClient {
                 stdio: Some((stdio, requests)),
             }),
             Err(error) => {
+                let unavailable = error.is::<tokio::time::error::Elapsed>()
+                    || error
+                        .downcast_ref::<ClientInitializeError>()
+                        .is_some_and(|error| {
+                            matches!(
+                                error,
+                                ClientInitializeError::ConnectionClosed(_)
+                                    | ClientInitializeError::TransportError { .. }
+                            )
+                        });
                 let error = error.context(format!(
                     "could not initialize {:?}",
                     endpoint.config.command
                 ));
+                let error = redactor.error(error);
+                let error = if unavailable {
+                    ServerUnavailable::wrap(error)
+                } else {
+                    error
+                };
                 stdio
-                    .finish(
-                        Err(redactor.error(error)),
-                        &requests.shutdown.force,
-                        &redactor,
-                    )
+                    .finish(Err(error), &requests.shutdown.force, &redactor)
                     .await
             }
         }
@@ -161,7 +201,14 @@ impl McpClient {
             request,
             elapsed,
         )
-        .await?
+        .await
+        .map_err(|error| {
+            if error.is::<tokio::time::error::Elapsed>() {
+                ServerUnavailable::wrap(error)
+            } else {
+                error
+            }
+        })?
         .map_err(|error| self.service_error(error, failure))
     }
 
@@ -227,8 +274,18 @@ impl McpClient {
             ServiceError::TransportSend(error) => rejected_status(error),
             _ => None,
         };
+        let unavailable = match &error {
+            ServiceError::TransportSend(_) => status.is_none(),
+            ServiceError::TransportClosed | ServiceError::Timeout { .. } => true,
+            _ => false,
+        };
         let error = with_credentials_hint(status, self.oauth, error.into());
-        self.redactor.error(error.context(context))
+        let error = self.redactor.error(error.context(context));
+        if unavailable {
+            ServerUnavailable::wrap(error)
+        } else {
+            error
+        }
     }
 }
 

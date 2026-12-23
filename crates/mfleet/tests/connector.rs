@@ -45,6 +45,9 @@ const PAYLOAD: &str = r#"{"message":"  hello\nworld  "}"#;
 const BRIEF: &str = "Short summary. A lot more detail follows in later sentences.";
 const ESSAY: &str = "Writes a very long single sentence of documentation without any full stop until much later, which is more than one result row should carry. Second sentence.";
 const MESSAGE: &str = "  hello\nworld  ";
+const PREREQUISITES: &str = "Install the fixture.\nPrepare the workspace.";
+const SETUP_METADATA: &str =
+    "metadata:\n  prerequisites: |-\n    Install the fixture.\n    Prepare the workspace.\n";
 
 fn write_connector(config: &Path, name: &str, yaml: &str) {
     let dir = config.join("connectors");
@@ -252,6 +255,23 @@ async fn invalid_connector_names_the_file() {
     assert!(stderr.contains("unexpected"), "{stderr}");
 }
 
+#[tokio::test]
+async fn invalid_metadata_is_a_config_error_even_in_metadata_only_mode() {
+    let config = tempfile::tempdir().unwrap();
+    write_connector(
+        config.path(),
+        "broken",
+        "type: mcp\ncommand: fixture\nmetadata: {unexpected: true}\n",
+    );
+    let output = run(&config, &["show", "broken", "--metadata=full"], None, 3).await;
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("broken.yml") && stderr.contains("unknown field"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn load_rejects_multi_component_and_absolute_names() {
     let config = tempfile::tempdir().unwrap();
@@ -427,6 +447,112 @@ async fn show_prints_configuration_and_first_line_of_description() {
 }
 
 #[tokio::test]
+async fn show_metadata_reads_only_the_connector_file() {
+    let config = tempfile::tempdir().unwrap();
+    write_connector(
+        config.path(),
+        "offline",
+        "type: mcp\ncommand: mfleet-nonexistent-fixture\nenv:\n  KEY: ${secret:missing}\nmetadata:\n  source: https://example.com/fixture\n  prerequisites: |\n    Install the fixture.\n    Prepare the workspace.\n",
+    );
+    for (flag, expected) in [
+        (
+            "--metadata=source",
+            "https://example.com/fixture\n".to_owned(),
+        ),
+        ("--metadata=prerequisites", format!("{PREREQUISITES}\n")),
+        (
+            "--metadata=full",
+            format!("Source: https://example.com/fixture\nPrerequisites:\n{PREREQUISITES}\n"),
+        ),
+    ] {
+        let output = run(&config, &["show", "offline", flag], None, 0).await;
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        assert!(output.stderr.is_empty());
+    }
+
+    write_connector(
+        config.path(),
+        "oauth",
+        "type: mcp\nurl: http://127.0.0.1:1/mcp\nauth: oauth\nmetadata:\n  source: https://example.com/fixture\n",
+    );
+    let output = run(&config, &["show", "oauth", "--metadata=full"], None, 0).await;
+    assert_eq!(output.stdout, b"Source: https://example.com/fixture\n");
+    assert!(output.stderr.is_empty());
+    assert!(!config.path().join("state").exists());
+    assert!(!config.path().join("cache").exists());
+    run(&config, &["show", "oauth", "--metadata"], None, 2).await;
+}
+
+#[tokio::test]
+async fn show_metadata_reports_missing_fields_on_stderr() {
+    let config = tempfile::tempdir().unwrap();
+    for (name, metadata, flag, missing) in [
+        (
+            "source-only",
+            "metadata: {source: somewhere}\n",
+            "prerequisites",
+            "prerequisites metadata",
+        ),
+        ("setup-only", SETUP_METADATA, "source", "source metadata"),
+        ("empty", "metadata: {}\n", "full", "metadata"),
+        ("absent", "", "full", "metadata"),
+    ] {
+        write_connector(
+            config.path(),
+            name,
+            &format!("type: mcp\ncommand: fixture\n{metadata}"),
+        );
+        let output = run(
+            &config,
+            &["show", name, &format!("--metadata={flag}")],
+            None,
+            0,
+        )
+        .await;
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("Connector {name:?} has no {missing}.\n")
+        );
+    }
+    let output = run(&config, &["show", "setup-only", "--metadata=full"], None, 0).await;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("Prerequisites:\n{PREREQUISITES}\n")
+    );
+    let output = run(&config, &["show", "missing", "--metadata=full"], None, 3).await;
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("connector \"missing\" not found"));
+}
+
+#[tokio::test]
+async fn show_lists_metadata_fields_while_list_and_search_only_show_their_usual_output() {
+    let config = serve().await;
+    add_to_connector(
+        &config,
+        "metadata:\n  source: https://example.com/fixture\n",
+    );
+    let output = run(&config, &["show", "test"], None, 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains(
+        "Type: mcp\nMetadata: source (mfleet connector show test --metadata=full)\nURL:"
+    ));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("https://example.com/fixture"));
+    let output = run(&config, &["list"], None, 0).await;
+    assert_eq!(output.stdout, b"test\n");
+    let output = run(&config, &["search", "echo", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["results"][0],
+        json!({
+            "connector": "test",
+            "tool": "echo",
+            "description": "Echo a message."
+        })
+    );
+    assert_eq!(report["problems"], json!([]));
+}
+
+#[tokio::test]
 async fn call_with_inline_payload_preserves_text_and_notes_non_text() {
     let config = serve().await;
     let output = run(&config, &["call", "test", "echo", PAYLOAD], None, 0).await;
@@ -569,8 +695,10 @@ async fn call_help_without_a_tool_shows_usage() {
 #[tokio::test]
 async fn tool_error_preserves_output_and_exits_one() {
     let config = serve().await;
+    add_to_connector(&config, SETUP_METADATA);
     let output = run(&config, &["call", "test", "fail", "{}"], None, 1).await;
     assert_eq!(output.stdout, b"tool failed\n");
+    assert!(output.stderr.is_empty());
 
     let json = run(&config, &["call", "test", "fail", "{}", "--json"], None, 1).await;
     let result: Value = serde_json::from_slice(&json.stdout).unwrap();
@@ -580,8 +708,11 @@ async fn tool_error_preserves_output_and_exits_one() {
 #[tokio::test]
 async fn protocol_error_exits_four() {
     let config = serve().await;
+    add_to_connector(&config, SETUP_METADATA);
     let output = run(&config, &["call", "test", "missing", "{}"], None, 4).await;
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown tool"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown tool"));
+    assert!(!stderr.contains("Prerequisites:"));
 }
 
 const TOKEN: &str = "test-token-3f9a";
@@ -745,6 +876,7 @@ async fn secrets_in_server_replies_are_redacted() {
 async fn rejected_tool_requests_get_the_credentials_hint() {
     let config = serve_with_auth().await;
     add_to_connector(&config, "headers:\n  Authorization: Bearer late\n");
+    add_to_connector(&config, SETUP_METADATA);
     for args in [
         &["call", "test", "echo", PAYLOAD][..],
         &["call", "test", "echo", "--help"][..],
@@ -752,6 +884,7 @@ async fn rejected_tool_requests_get_the_credentials_hint() {
     ] {
         let output = run_without_sops(&config, args, 4).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Prerequisites:"), "{stderr}");
         assert!(
             stderr.contains(
                 "the server rejected the credentials (HTTP 401); the token may be wrong or expired"
@@ -765,6 +898,7 @@ async fn rejected_tool_requests_get_the_credentials_hint() {
 async fn rejected_token_exits_four_with_a_hint() {
     let config = serve_with_auth().await;
     add_to_connector(&config, SECRET_HEADER);
+    add_to_connector(&config, SETUP_METADATA);
     if !write_secrets(&config, "test:\n  token: wrong-token\n") {
         return;
     }
@@ -778,6 +912,7 @@ async fn rejected_token_exits_four_with_a_hint() {
         assert!(stderr.contains("HTTP 401"), "{stderr}");
         assert!(stderr.contains("token may be wrong or expired"), "{stderr}");
         assert!(!stderr.contains("wrong-token"), "{stderr}");
+        assert!(!stderr.contains("Prerequisites:"), "{stderr}");
     }
 }
 
@@ -1048,6 +1183,68 @@ async fn unreachable_connectors_read_without_rmcp_internals() {
     assert_eq!(report["problems"][0]["reason"], expected);
     assert_eq!(report["problems"][0]["kind"], "unreachable");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("literal-query-secret"));
+}
+
+#[tokio::test]
+async fn unreachable_connector_adds_prerequisites_to_errors_and_a_command_to_search() {
+    let config = tempfile::tempdir().unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    write_connector(
+        config.path(),
+        "offline",
+        &format!("type: mcp\nurl: http://{address}/mcp\n{SETUP_METADATA}  source: somewhere\n"),
+    );
+    let output = run(&config, &["show", "offline"], None, 4).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains(
+        "Metadata: source, prerequisites (mfleet connector show offline --metadata=full)\n"
+    ));
+    let suffix = format!("\nPrerequisites:\n{PREREQUISITES}\n");
+    assert!(String::from_utf8_lossy(&output.stderr).ends_with(&suffix));
+    let output = run(&config, &["call", "offline", "echo", PAYLOAD], None, 4).await;
+    assert!(String::from_utf8_lossy(&output.stderr).ends_with(&suffix));
+    let output = run(&config, &["search", "echo"], None, 4).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("    Check: mfleet connector show offline --metadata=prerequisites\n"));
+    assert!(!stdout.contains("Install the fixture."));
+    let output = run(&config, &["search", "echo", "--json"], None, 4).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let problem = &report["problems"][0];
+    assert_eq!(problem["kind"], "unreachable");
+    assert_eq!(
+        problem["fix"],
+        "mfleet connector show offline --metadata=prerequisites"
+    );
+    assert!(
+        !problem["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Install the fixture.")
+    );
+}
+
+#[tokio::test]
+async fn transport_failure_after_connection_adds_prerequisites() {
+    let app = fixture_app().layer(middleware::from_fn(|request: Request, next: Next| async {
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        if String::from_utf8_lossy(&body).contains("\"tools/") {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(Request::from_parts(parts, body.into())).await
+    }));
+    let config = serve_app(app).await;
+    add_to_connector(&config, SETUP_METADATA);
+    for args in [&["call", "test", "echo", PAYLOAD][..], &["show", "test"]] {
+        let output = run(&config, args, None, 4).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("503"), "{stderr}");
+        assert!(
+            stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")),
+            "{stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1463,8 +1660,9 @@ async fn stdio_failure_reports_redacted_stderr_for_initialization_and_tool_calls
     if !write_secrets(&config, &format!("test:\n  token: {STDIO_TOKEN:?}\n")) {
         return;
     }
-    stdio_connector(&config, "early", "early", SECRET_ENV);
-    stdio_connector(&config, "crash", "crash", SECRET_ENV);
+    let fields = format!("{SECRET_ENV}{SETUP_METADATA}");
+    stdio_connector(&config, "early", "early", &fields);
+    stdio_connector(&config, "crash", "crash", &fields);
     for (name, args, expected) in [
         ("early", &["show", "early"][..], "fixture stderr [redacted]"),
         (
@@ -1481,6 +1679,10 @@ async fn stdio_failure_reports_redacted_stderr_for_initialization_and_tool_calls
             "{stderr}"
         );
         assert!(!stderr.contains(STDIO_TOKEN), "{stderr}");
+        assert!(
+            stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")),
+            "{stderr}"
+        );
     }
 }
 
@@ -1511,6 +1713,38 @@ async fn stdio_missing_command_is_a_config_error() {
 }
 
 #[tokio::test]
+async fn missing_command_with_prerequisites_has_a_copyable_search_fix() {
+    let config = tempfile::tempdir().unwrap();
+    let name = "test's fixture";
+    write_connector(
+        config.path(),
+        name,
+        &format!("type: mcp\ncommand: mfleet-nonexistent-fixture\n{SETUP_METADATA}"),
+    );
+    let output = run(&config, &["call", name, "echo", PAYLOAD], None, 3).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("command not found"));
+    assert!(stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")));
+    let output = run(&config, &["search", "echo", "--json"], None, 3).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["problems"][0]["fix"],
+        "mfleet connector show --metadata=prerequisites -- 'test'\\''s fixture'"
+    );
+    let output = run(
+        &config,
+        &["show", "--metadata=prerequisites", "--", name],
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{PREREQUISITES}\n")
+    );
+}
+
+#[tokio::test]
 async fn stdio_rotates_the_log_and_keeps_only_the_previous_file() {
     if !python3_available() {
         return;
@@ -1536,7 +1770,7 @@ async fn stdio_unusable_working_directory_is_a_config_error() {
     write_connector(
         config.path(),
         "bad-cwd",
-        &format!("type: mcp\ncommand: mfleet-nonexistent-fixture\ncwd: {cwd:?}\n"),
+        &format!("type: mcp\ncommand: mfleet-nonexistent-fixture\ncwd: {cwd:?}\n{SETUP_METADATA}"),
     );
     let output = run(&config, &["show", "bad-cwd"], None, 3).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1545,11 +1779,23 @@ async fn stdio_unusable_working_directory_is_a_config_error() {
         "{stderr}"
     );
     assert!(stderr.contains(cwd.to_str().unwrap()), "{stderr}");
+    assert!(
+        stderr.ends_with(&format!("\nPrerequisites:\n{PREREQUISITES}\n")),
+        "{stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Metadata: prerequisites (mfleet connector show bad-cwd --metadata=full)\n")
+    );
 
     fs::write(&cwd, "").unwrap();
     let output = run(&config, &["search", "echo", "--json"], None, 3).await;
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["problems"][0]["kind"], "config", "{report}");
+    assert_eq!(
+        report["problems"][0]["fix"],
+        "mfleet connector show bad-cwd --metadata=prerequisites"
+    );
     assert!(
         report["problems"][0]["reason"]
             .as_str()
@@ -1609,7 +1855,7 @@ async fn assert_stdio_processes_exit(args: &[&str], signals: &[&str], code: i32)
         return;
     }
     let config = tempfile::tempdir().unwrap();
-    stdio_connector(&config, "hang", "hang", "");
+    stdio_connector(&config, "hang", "hang", SETUP_METADATA);
     let cli = connector_command(&config, args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1670,6 +1916,7 @@ async fn assert_stdio_processes_exit(args: &[&str], signals: &[&str], code: i32)
             stdout.contains("timed out initializing MCP") && stdout.contains("fixture stderr"),
             "{stdout}"
         );
+        assert!(stdout.contains("Check: mfleet connector show hang --metadata=prerequisites"));
     }
 }
 

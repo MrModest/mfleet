@@ -989,7 +989,7 @@ async fn search_reports_a_connector_that_needs_login_next_to_a_healthy_one() {
 
 #[tokio::test]
 async fn search_exits_five_when_login_is_the_only_obstacle() {
-    let fixture = serve("auth: oauth\n").await;
+    let fixture = serve("auth: oauth\nmetadata: {prerequisites: Prepare the fixture.}\n").await;
     if !write_secrets(fixture.config.path(), "unused: x\n") {
         return;
     }
@@ -1009,6 +1009,14 @@ async fn search_exits_five_when_login_is_the_only_obstacle() {
     let report = report(&output);
     assert_eq!(report["results"], json!([]));
     assert_eq!(report["problems"][0]["kind"], "login_required");
+    assert_eq!(report["problems"][0]["fix"], "mfleet connector login test");
+    for args in [&["show", "test"][..], &["call", "test", "echo", PAYLOAD]] {
+        let output = run(&fixture, args, 5).await;
+        assert_eq!(
+            text(&output.stderr),
+            "error: connector \"test\" needs authorization\n  run: mfleet connector login test\n"
+        );
+    }
     assert_eq!(fixture.with(|auth| auth.registrations), 0);
 }
 
