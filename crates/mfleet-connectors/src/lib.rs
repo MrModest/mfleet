@@ -7,7 +7,7 @@ pub mod template;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
-    fs, io,
+    fmt, fs, io,
     path::{Component, Path, PathBuf},
 };
 
@@ -24,6 +24,16 @@ use template::Template;
 pub struct Connector {
     pub path: PathBuf,
     pub transport: Transport,
+    pub metadata: ConnectorMetadata,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorMetadata {
+    #[serde(default, deserialize_with = "metadata_string")]
+    pub source: Option<String>,
+    #[serde(default, deserialize_with = "metadata_string")]
+    pub prerequisites: Option<String>,
 }
 
 #[derive(Debug)]
@@ -261,6 +271,8 @@ struct ConnectorFile {
     headers: Option<BTreeMap<String, String>>,
     #[serde(default, deserialize_with = "present")]
     auth: Option<Option<AuthFile>>,
+    #[serde(default, deserialize_with = "present")]
+    metadata: Option<ConnectorMetadata>,
 }
 
 /// `auth: oauth`, or `auth: {oauth: {client_id: ..., client_secret: ...}}`.
@@ -389,13 +401,37 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-fn parse(path: PathBuf, data: &str) -> Result<Connector> {
-    let transport =
-        parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
-    Ok(Connector { path, transport })
+fn metadata_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    struct Text;
+
+    impl serde::de::Visitor<'_> for Text {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            Ok(value.to_owned())
+        }
+    }
+
+    deserializer.deserialize_any(Text).map(Some)
 }
 
-fn parse_file(data: &str) -> Result<Transport> {
+fn parse(path: PathBuf, data: &str) -> Result<Connector> {
+    let (transport, metadata) =
+        parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
+    Ok(Connector {
+        path,
+        transport,
+        metadata,
+    })
+}
+
+fn parse_file(data: &str) -> Result<(Transport, ConnectorMetadata)> {
     // YAML snippets may include credentials on lines next to the error.
     let options = serde_saphyr::options! { with_snippet: false, emit_comments: false };
     let ConnectorFile {
@@ -407,8 +443,25 @@ fn parse_file(data: &str) -> Result<Transport> {
         env,
         headers,
         auth,
+        metadata,
     } = serde_saphyr::from_str_with_options(data, options)?;
-    match (url, command) {
+    let ConnectorMetadata {
+        source,
+        prerequisites,
+    } = metadata.unwrap_or_default();
+    let source = source
+        .map(|value| {
+            ensure!(
+                !value.contains(['\n', '\r']),
+                "metadata.source must be a single line"
+            );
+            process_literal(value, "metadata.source", true)
+        })
+        .transpose()?;
+    let prerequisites = prerequisites
+        .map(|value| process_literal(value, "metadata.prerequisites", true))
+        .transpose()?;
+    let transport = match (url, command) {
         (Some(url), None) => {
             ensure!(
                 args.is_none() && cwd.is_none() && env.is_none(),
@@ -421,16 +474,16 @@ fn parse_file(data: &str) -> Result<Transport> {
                 headers.is_none() && auth.is_none(),
                 "headers and auth require an HTTP connector"
             );
-            let command = process_literal(command, "command")?;
+            let command = process_literal(command, "command", false)?;
             ensure!(!command.is_empty(), "command must not be empty");
             let args = args
                 .unwrap_or_default()
                 .into_iter()
-                .map(|arg| process_literal(arg, "args"))
+                .map(|arg| process_literal(arg, "args", false))
                 .collect::<Result<_>>()?;
             let cwd = cwd
                 .map(|cwd| -> Result<_> {
-                    let cwd = process_literal(cwd, "cwd")?;
+                    let cwd = process_literal(cwd, "cwd", false)?;
                     ensure!(!cwd.is_empty(), "cwd must not be empty");
                     Ok(PathBuf::from(cwd))
                 })
@@ -453,12 +506,31 @@ fn parse_file(data: &str) -> Result<Transport> {
             }))
         }
         _ => bail!("exactly one of url or command is required"),
-    }
+    }?;
+    Ok((
+        transport,
+        ConnectorMetadata {
+            source,
+            prerequisites,
+        },
+    ))
 }
 
-fn process_literal(value: String, field: &str) -> Result<String> {
+fn process_literal(value: String, field: &str, dollar_escapes: bool) -> Result<String> {
     ensure!(
-        !value.split("${").skip(1).any(|rest| {
+        !value.match_indices("${").any(|(index, _)| {
+            // Metadata unescapes pairs of dollars. Stdio process settings pass them through.
+            if dollar_escapes {
+                let preceding = value[..index]
+                    .bytes()
+                    .rev()
+                    .take_while(|&b| b == b'$')
+                    .count();
+                if preceding % 2 == 1 {
+                    return false;
+                }
+            }
+            let rest = &value[index + 2..];
             let reference = rest.split(['}', '{']).next().unwrap_or_default();
             reference.split_once(':').is_some_and(|(namespace, _)| {
                 !namespace.is_empty() && namespace.chars().all(|c| !c.is_whitespace())
@@ -467,7 +539,11 @@ fn process_literal(value: String, field: &str) -> Result<String> {
         "{field} cannot contain references"
     );
     ensure!(!value.contains('\0'), "{field} cannot contain a NUL byte");
-    Ok(value)
+    if dollar_escapes {
+        Ok(value.replace("$$", "$"))
+    } else {
+        Ok(value)
+    }
 }
 
 fn parse_http(
@@ -609,6 +685,63 @@ mod tests {
             "https://mcp.deepwiki.com/mcp"
         );
         assert!(http(&connector).headers.is_empty());
+        assert!(connector.metadata.source.is_none());
+        assert!(connector.metadata.prerequisites.is_none());
+    }
+
+    #[test]
+    fn metadata_keeps_multiline_text_and_unescapes_dollars() {
+        let http = parse(
+            FILE.into(),
+            &format!("{VALID}metadata:\n  source: https://example.com/$$repo\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            http.metadata.source.as_deref(),
+            Some("https://example.com/$repo")
+        );
+        assert!(http.metadata.prerequisites.is_none());
+
+        let stdio = parse(
+            FILE.into(),
+            "type: mcp\ncommand: fixture\nmetadata:\n  prerequisites: |\n    Pay $$10\n    Write $${var:path} to ${HOME}\n",
+        )
+        .unwrap();
+        assert!(stdio.metadata.source.is_none());
+        assert_eq!(
+            stdio.metadata.prerequisites.as_deref(),
+            Some("Pay $10\nWrite ${var:path} to ${HOME}\n")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_metadata() {
+        for (fields, expected) in [
+            ("unknown: value", "unknown field"),
+            (
+                "source: ${secret:src}",
+                "metadata.source cannot contain references",
+            ),
+            (
+                "prerequisites: $$${anything:setup}",
+                "metadata.prerequisites cannot contain references",
+            ),
+            (
+                "source: \"first\\nsecond\"",
+                "metadata.source must be a single line",
+            ),
+            (
+                "prerequisites: \"one\\0two\"",
+                "metadata.prerequisites cannot contain a NUL byte",
+            ),
+            ("source: [first, second]", "expected a string"),
+            ("source: 123", "expected a string"),
+            ("prerequisites: false", "expected a string"),
+        ] {
+            let data = format!("{VALID}metadata:\n  {fields}\n");
+            let error = parse(FILE.into(), &data).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use mfleet_secrets::Secrets;
 
 use super::{
     CliResult, Failure, ResultExt, Shutdown, Target, config_dir, connect, connector_failure,
-    load_target,
+    load_target, metadata_command, prerequisites_for, shell_arg,
 };
 
 const PARALLEL_REFRESHES: usize = 8;
@@ -78,13 +78,14 @@ impl Search {
             tools,
             result,
             cache_used,
+            fix,
         } = completed;
         if let Err((kind, error)) = result {
             self.problems.push(Problem {
                 kind,
                 connector: Some(name.clone()),
                 reason: connector_reason(kind, &error),
-                fix: connector_fix(kind, &name),
+                fix: fix.unwrap_or_else(|| connector_fix(kind, &name)),
                 tools_searched: tools.is_some(),
                 cached_age_seconds: cache_used.as_ref().map(|cache| cache.age.as_secs()),
                 stale_cache: cache_used.is_some_and(|cache| cache.stale),
@@ -101,6 +102,7 @@ struct Completed {
     tools: Option<Vec<ToolSummary>>,
     result: CliResult<()>,
     cache_used: Option<CacheUse>,
+    fix: Option<Fix>,
 }
 
 struct CacheUse {
@@ -284,6 +286,7 @@ async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) ->
             tools: cached.map(|entry| entry.tools),
             result,
             cache_used,
+            fix: None,
         };
     }
 
@@ -328,16 +331,19 @@ async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) ->
                 tools: Some(tools),
                 result,
                 cache_used: None,
+                fix: None,
             }
         }
-        Err(error) => Completed {
+        Err((kind, error)) => Completed {
+            fix: prerequisites_for(&target.metadata, &error)
+                .map(|_| Fix::new("Check", metadata_command(&target.name, "prerequisites"))),
             name: target.name,
             cache_used: cached.as_ref().map(|entry| CacheUse {
                 age: entry.age,
                 stale: !entry.is_fresh(),
             }),
             tools: cached.map(|entry| entry.tools),
-            result: Err(error),
+            result: Err((kind, error)),
         },
     }
 }
@@ -418,18 +424,6 @@ fn connector_fix(kind: Failure, name: &str) -> Fix {
             Fix::new("Check", format!("mfleet connector show {name}"))
         }
         Failure::Login => Fix::new("Run", format!("mfleet connector login {name}")),
-    }
-}
-
-fn shell_arg(name: &str) -> String {
-    if name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && !name.starts_with('-')
-    {
-        name.into()
-    } else {
-        format!("-- '{}'", name.replace('\'', "'\\''"))
     }
 }
 

@@ -9,13 +9,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{CommandFactory, Subcommand};
+use clap::{CommandFactory, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use mfleet_connectors::{
-    Endpoint, HttpEndpoint,
+    Connector, ConnectorMetadata, Endpoint, HttpEndpoint,
     cache::{ToolCache, ToolSummary},
-    mcp::{CallToolResult, ContentBlock, JsonObject, McpClient, Shutdown, StdioConfigError, Tool},
+    mcp::{
+        CallToolResult, ContentBlock, JsonObject, McpClient, ServerUnavailable, Shutdown,
+        StdioConfigError, Tool,
+    },
     oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
 use mfleet_secrets::Secrets;
@@ -33,7 +36,12 @@ pub enum Command {
     /// List configured connectors.
     List,
     /// Show a connector's configuration, login state, reachability, and tools.
-    Show { name: String },
+    Show {
+        name: String,
+        /// Read metadata from the file without connecting.
+        #[arg(long, value_enum)]
+        metadata: Option<MetadataField>,
+    },
     /// Search tools across configured connectors.
     Search {
         query: String,
@@ -73,6 +81,13 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum MetadataField {
+    Source,
+    Prerequisites,
+    Full,
+}
+
 pub fn run(command: Command) -> CliResult<ExitCode> {
     match command {
         Command::List => {
@@ -90,7 +105,17 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             refresh,
             json,
         } => run_interruptible(|shutdown| search::run(&query, limit, refresh, json, shutdown)),
-        Command::Show { name } => {
+        Command::Show {
+            name,
+            metadata: Some(field),
+        } => {
+            let connector = read_connector(&config_dir()?, &name)?;
+            show_metadata(&name, &connector.metadata, field)
+        }
+        Command::Show {
+            name,
+            metadata: None,
+        } => {
             let mut target = load(&name)?;
             target.run(show)
         }
@@ -161,6 +186,7 @@ fn config_dir() -> CliResult<PathBuf> {
 struct Target {
     name: String,
     path: PathBuf,
+    metadata: ConnectorMetadata,
     endpoint: Endpoint,
     /// Set when the connector uses OAuth.
     tokens: Option<TokenStore>,
@@ -217,10 +243,15 @@ fn connector_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Erro
 
 fn load(name: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
+    let connector = read_connector(&config_dir, name)?;
     // Decrypts the secrets file only if the connector references a secret.
     let secrets = Secrets::from_config_dir(&config_dir);
-    if let Some(target) = load_target(&config_dir, &secrets, name)? {
-        return Ok(target);
+    resolve_target(&config_dir, &secrets, name, connector)
+}
+
+fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
+    if let Some(connector) = mfleet_connectors::load(config_dir, name).code(Failure::Config)? {
+        return Ok(connector);
     }
     let directory = config_dir.join("connectors");
     let names = mfleet_connectors::list_names(&directory).code(Failure::Config)?;
@@ -236,10 +267,20 @@ fn load(name: &str) -> CliResult<Target> {
 }
 
 fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Option<Target>> {
-    let Some(connector) = mfleet_connectors::load(config_dir, name).code(Failure::Config)? else {
-        return Ok(None);
-    };
+    mfleet_connectors::load(config_dir, name)
+        .code(Failure::Config)?
+        .map(|connector| resolve_target(config_dir, secrets, name, connector))
+        .transpose()
+}
+
+fn resolve_target(
+    config_dir: &Path,
+    secrets: &Secrets,
+    name: &str,
+    mut connector: Connector,
+) -> CliResult<Target> {
     let path = connector.path.clone();
+    let metadata = std::mem::take(&mut connector.metadata);
     let endpoint = connector
         .resolve(|key| secrets.get(key))
         .code(Failure::Config)?;
@@ -250,13 +291,14 @@ fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Op
         _ => None,
     };
     let cache = mfleet_config::cache_dir().map(|dir| ToolCache::new(&dir, name, &endpoint));
-    Ok(Some(Target {
+    Ok(Target {
         name: name.to_owned(),
         path,
+        metadata,
         endpoint,
         tokens,
         cache,
-    }))
+    })
 }
 
 impl Target {
@@ -264,11 +306,25 @@ impl Target {
         &mut self,
         operation: impl AsyncFnOnce(&mut Self, Shutdown) -> CliResult<ExitCode>,
     ) -> CliResult<ExitCode> {
-        if self.is_stdio() {
+        let result = if self.is_stdio() {
             run_interruptible(|shutdown| operation(self, shutdown))
         } else {
             run_async(operation(self, Shutdown::default()))
-        }
+        };
+        result.map_err(|(kind, error)| {
+            let error = match prerequisites_for(&self.metadata, &error) {
+                Some(text) => {
+                    let mut message = format!("{error:#}\n  Prerequisites:");
+                    for line in text.trim_end_matches(['\r', '\n']).lines() {
+                        message.push_str("\n  ");
+                        message.push_str(line);
+                    }
+                    anyhow!(message)
+                }
+                None => error,
+            };
+            (kind, error)
+        })
     }
 
     fn is_stdio(&self) -> bool {
@@ -284,6 +340,87 @@ impl Target {
             eprintln!("warning: connector {:?}: {error:#}", self.name);
         }
     }
+}
+
+fn prerequisites_for<'a>(
+    metadata: &'a ConnectorMetadata,
+    error: &anyhow::Error,
+) -> Option<&'a str> {
+    if error.is::<StdioConfigError>() || error.is::<ServerUnavailable>() {
+        metadata.prerequisites.as_deref()
+    } else {
+        None
+    }
+}
+
+fn metadata_command(name: &str, field: &str) -> String {
+    let argument = shell_arg(name);
+    if argument.starts_with("-- ") {
+        format!("mfleet connector show --metadata={field} {argument}")
+    } else {
+        format!("mfleet connector show {argument} --metadata={field}")
+    }
+}
+
+fn shell_arg(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !name.starts_with('-')
+    {
+        name.into()
+    } else {
+        format!("-- '{}'", name.replace('\'', "'\\''"))
+    }
+}
+
+fn show_metadata(
+    name: &str,
+    metadata: &ConnectorMetadata,
+    field: MetadataField,
+) -> CliResult<ExitCode> {
+    let mut stdout = io::stdout().lock();
+    let result = match field {
+        MetadataField::Source => metadata
+            .source
+            .as_deref()
+            .map(|value| write_metadata(&mut stdout, value)),
+        MetadataField::Prerequisites => metadata
+            .prerequisites
+            .as_deref()
+            .map(|value| write_metadata(&mut stdout, value)),
+        MetadataField::Full => {
+            if let Some(source) = &metadata.source {
+                writeln!(stdout, "Source: {source}").code(Failure::Operation)?;
+            }
+            if let Some(text) = &metadata.prerequisites {
+                writeln!(stdout, "Prerequisites:").code(Failure::Operation)?;
+                write_metadata(&mut stdout, text).code(Failure::Operation)?;
+            }
+            (metadata.source.is_some() || metadata.prerequisites.is_some()).then_some(Ok(()))
+        }
+    };
+    if let Some(result) = result {
+        result
+            .and_then(|()| stdout.flush())
+            .code(Failure::Operation)?;
+    } else {
+        let missing = match field {
+            MetadataField::Source => "source metadata",
+            MetadataField::Prerequisites => "prerequisites metadata",
+            MetadataField::Full => "metadata",
+        };
+        eprintln!("Connector {name:?} has no {missing}.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_metadata(out: &mut impl Write, value: &str) -> io::Result<()> {
+    out.write_all(value.as_bytes())?;
+    if !value.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn run_async<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
@@ -390,6 +527,16 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", target.path.display()).code(Failure::Operation)?;
     writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
+    let fields = match (&target.metadata.source, &target.metadata.prerequisites) {
+        (Some(_), Some(_)) => "source, prerequisites",
+        (Some(_), None) => "source",
+        (None, Some(_)) => "prerequisites",
+        (None, None) => "",
+    };
+    if !fields.is_empty() {
+        let command = metadata_command(&target.name, "full");
+        writeln!(stdout, "Metadata: {fields} ({command})").code(Failure::Operation)?;
+    }
     // Templates print as written, so resolved secrets never reach stdout.
     match &target.endpoint {
         Endpoint::Http(endpoint) => {

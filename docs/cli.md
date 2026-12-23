@@ -17,6 +17,7 @@ mfleet
 ├── connector
 │   ├── list                              configured connectors
 │   ├── show <name>                       config, where it came from, login state, reachability, tools
+│   │   └── --metadata=<source|prerequisites|full>  read metadata from the file
 │   ├── search <query>                    find tools across connectors
 │   │   ├── --limit <N>                   maximum results (default 10)
 │   │   ├── --refresh                     refetch every tool list
@@ -58,8 +59,17 @@ headers:
 | `env` | no | Stdio only. A map of names and values that adds to or overrides the inherited environment. |
 | `headers` | no | HTTP only. Headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
 | `auth` | no | HTTP only. Set to `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header, and the `url` must then use HTTPS (plain HTTP only to `localhost` or a loopback address) and contain no references. |
+| `metadata` | no | HTTP or stdio. A map with up to two keys, `source` for a single-line string and `prerequisites` for setup instructions that may span several lines. Unknown keys and references are config errors. Use `$$` for a literal `$`. |
 
 `connector show` prints `url` and `headers` as written, with references unresolved. For an OAuth client secret it prints only `configured`.
+
+### Show connector metadata
+
+When metadata is present, `mfleet connector show <name>` lists the available fields near the top. To read a field directly, pass `--metadata=source` or `--metadata=prerequisites`. Each prints the field value on its own. Use `--metadata=full` to print all available fields with labels. The flag requires a value. If there is no requested metadata, the command prints a note on stderr and exits 0.
+
+With `--metadata`, `show` reads only the connector file. It works offline and needs no server executable, secrets file, or stored login.
+
+For connection failures, such as a missing executable, an unusable working directory, or an unreachable or exited server, `call` and `show` append the connector's prerequisites to the error when the field is set.
 
 ### Stdio connectors
 
@@ -73,6 +83,11 @@ args: [mcp]
 cwd: /some/fixed/dir
 env:
   SOME_API_KEY: "${secret:gitnexus.key}"
+metadata:
+  source: https://github.com/abhigyanpatwari/GitNexus
+  prerequisites: |
+    To install on macOS, run `brew install gitnexus`.
+    To make a repository visible to GitNexus, run `gitnexus analyze --embeddings` in it.
 ```
 
 `connector show` prints the command, arguments, working directory, and environment entries, with references left unresolved. For stdio, references are allowed only in `env` values.
@@ -151,6 +166,8 @@ Tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$X
 An HTTP connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message.
 
 If a refresh fails, search lists the problem after the matches on stdout. It reports the age of any cached list it used and explicitly says when a connector had no tools it could search. With `--json`, stdout is an object containing `results` and `problems` arrays. Each result has `connector`, `tool`, and `description`. Each problem has `kind`, `connector` (null for a directory-wide problem), `reason`, `fix`, `tools_searched`, and `cached_age_seconds` (null when no cached list was used). `kind` is `login_required`, `unreachable`, `config`, or `cache`.
+
+For the same connection failures, search points to `mfleet connector show <name> --metadata=prerequisites` when the connector has prerequisites. Text output gives the command on a `Check:` line, and JSON puts the command alone in `fix`.
 
 Search never starts a login and never prints a token. A connector with `auth: oauth` that needs a login is a `login_required` problem: the connector has no stored tokens, the authorization server rejected its refresh token, the server answered 401, or the `url` changed since the login. Its `fix` is `mfleet connector login <name>`, which the text format prints as `Run: mfleet connector login <name>`. Only the user can complete a login, so an agent that needs this connector asks the user to run it. Search reads the login state from the token file before it trusts a cached list, so a connector that needs a login is reported even when its list is fresh. If a cached list exists, search still searches it, and the problem says `Used cached tools (N seconds old). Login is required.`, or `Used stale cached tools` when the list is over a day old. A token refresh that fails for another reason, such as an overloaded authorization server, is an `unreachable` problem, not a login problem, because a later search may succeed.
 

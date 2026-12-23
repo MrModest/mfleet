@@ -24,7 +24,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{StdioEndpoint, mcp::Redactor};
+use crate::{
+    StdioEndpoint,
+    mcp::{Redactor, ServerUnavailable},
+};
 
 const LOG_LIMIT: u64 = 1024 * 1024;
 const MAX_LINE: usize = 16 * 1024;
@@ -221,7 +224,11 @@ impl StdioSession {
                 message.push_str("\n  ");
                 message.push_str(&line);
             }
-            anyhow!(message)
+            if error.is::<ServerUnavailable>() {
+                ServerUnavailable(message).into()
+            } else {
+                anyhow!(message)
+            }
         })
     }
 
