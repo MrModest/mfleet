@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/*"]
+# Not crates/*: crates/connectors is a folder of crates, not a crate. Each built-in
+# connector there joins the workspace as a path dependency of the mfleet binary.
+members = ["crates/mfleet*"]
 resolver = "3"
 
 [workspace.package]

@@ -2,7 +2,7 @@
 
 ## Layout
 
-The root `Cargo.toml` is a virtual workspace: it describes the workspace rather than a package. Crates live one level deep in `crates/*`, with each folder named after its package. Create a domain crate when it has real code, not in advance. The `mfleet` binary owns clap parsing and maps each area to `src/cmd/<area>.rs`. See [ADR 0001](adr/0001-cargo-workspace-layout.md) for the boundaries and rationale.
+The root `Cargo.toml` is a virtual workspace: it describes the workspace rather than a package. Crates live one level deep in `crates/*`, with each folder named after its package. The exception is built-in connectors, which live in `crates/connectors/<name>/` as `mfleet-connector-<name>` ([ADR 0002](adr/0002-built-in-connectors.md)). Create a domain crate when it has real code, not in advance. The `mfleet` binary owns clap parsing and maps each area to `src/cmd/<area>.rs`. See [ADR 0001](adr/0001-cargo-workspace-layout.md) for the boundaries and rationale.
 
 ## Dependencies
 

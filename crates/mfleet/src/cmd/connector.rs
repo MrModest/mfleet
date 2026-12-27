@@ -31,6 +31,7 @@ use tokio::{
 };
 
 use super::{CliResult, Failure, ResultExt};
+use crate::builtins::BUILTINS;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -124,7 +125,7 @@ pub enum MetadataField {
 pub fn run(command: Command) -> CliResult<ExitCode> {
     match command {
         Command::List => {
-            let names = mfleet_connectors::list(&config_dir()?).code(Failure::Config)?;
+            let names = mfleet_connectors::list(&config_dir()?, BUILTINS).code(Failure::Config)?;
             let mut stdout = io::stdout().lock();
             for name in names {
                 writeln!(stdout, "{name}").code(Failure::Operation)?;
@@ -280,10 +281,10 @@ fn oauth_target(target: &Target) -> CliResult<(&HttpEndpoint, &TokenStore)> {
         anyhow!(
             "connector {:?} does not use OAuth{}",
             target.name,
-            if target.is_stdio() {
-                String::new()
-            } else {
+            if let Endpoint::Http(_) = target.endpoint {
                 format!("; add `auth: oauth` to {}", target.path.display())
+            } else {
+                String::new()
             },
         ),
     ))
@@ -318,13 +319,15 @@ fn connector_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Erro
 fn load(name: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
     let connector = read_connector(&config_dir, name)?;
-    // Decrypts the secrets file only if the connector references a secret.
+    // Decrypts the secrets file only if the connector needs a secret.
     let secrets = Secrets::from_config_dir(&config_dir);
     resolve_target(&config_dir, &secrets, name, connector)
 }
 
 fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
-    if let Some(connector) = mfleet_connectors::load(config_dir, name).code(Failure::Config)? {
+    if let Some(connector) =
+        mfleet_connectors::load(config_dir, name, BUILTINS).code(Failure::Config)?
+    {
         return Ok(connector);
     }
     let directory = config_dir.join("connectors");
@@ -341,7 +344,7 @@ fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
 }
 
 fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Option<Target>> {
-    mfleet_connectors::load(config_dir, name)
+    mfleet_connectors::load(config_dir, name, BUILTINS)
         .code(Failure::Config)?
         .map(|connector| resolve_target(config_dir, secrets, name, connector))
         .transpose()
@@ -581,6 +584,10 @@ async fn connect(
                 .join(format!("{}.log", target.name));
             McpClient::connect_stdio(endpoint, &path, shutdown, deadline).await
         }
+        Endpoint::Builtin(endpoint) => Ok(McpClient::connect_builtin(
+            endpoint,
+            mfleet_config::state_dir().as_deref(),
+        )),
     };
     result.map_err(|error| connector_failure(&target.name, error))
 }
@@ -602,7 +609,11 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
 async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", target.path.display()).code(Failure::Operation)?;
-    writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
+    let kind = match &target.endpoint {
+        Endpoint::Builtin(_) => "builtin",
+        Endpoint::Http(_) | Endpoint::Stdio(_) => "mcp",
+    };
+    writeln!(stdout, "Type: {kind}").code(Failure::Operation)?;
     if target.require_access_token {
         writeln!(stdout, "Tool calls require an access token.").code(Failure::Operation)?;
     }
@@ -639,6 +650,10 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
                     writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
                 }
             }
+        }
+        Endpoint::Builtin(endpoint) => {
+            let name = endpoint.config.connector.name();
+            writeln!(stdout, "Built-in: {name}").code(Failure::Operation)?;
         }
     }
     if let Endpoint::Http(endpoint) = &target.endpoint

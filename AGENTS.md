@@ -8,6 +8,10 @@ Use `docs/discovery/_template.md` for new notes.
 
 Architecture decisions live in `docs/adr/`. Read them before changing the crate layout or adding a crate.
 
+## Built-in connectors
+
+Built-in connectors live in `crates/connectors/<name>/`, one crate each. Read `docs/adr/0002-built-in-connectors.md` before adding, changing, or removing one.
+
 ## CLI conventions
 
 The command tree, naming rules, and exit codes live in `docs/cli.md`. Follow it when adding or changing commands.

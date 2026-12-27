@@ -1,4 +1,5 @@
 pub mod access;
+pub mod builtin;
 pub mod cache;
 pub mod mcp;
 pub mod oauth;
@@ -18,6 +19,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde::Deserialize;
 use url::Url;
 
+use builtin::{Builtin, BuiltinConnector, BuiltinEndpoint};
 use template::Template;
 
 /// A connector as written in its file. Values may hold unresolved references.
@@ -42,6 +44,7 @@ pub struct ConnectorMetadata {
 pub enum Transport {
     Http(HttpConnector),
     Stdio(StdioConnector),
+    Builtin(BuiltinConnector),
 }
 
 #[derive(Debug)]
@@ -79,6 +82,7 @@ pub(crate) struct OAuthClient {
 pub enum Endpoint {
     Http(HttpEndpoint),
     Stdio(StdioEndpoint),
+    Builtin(BuiltinEndpoint),
 }
 
 impl Endpoint {
@@ -87,6 +91,7 @@ impl Endpoint {
         match self {
             Self::Http(endpoint) => endpoint.secrets.push(secret),
             Self::Stdio(endpoint) => endpoint.secrets.push(secret),
+            Self::Builtin(endpoint) => endpoint.secrets.push(secret),
         }
     }
 }
@@ -143,6 +148,7 @@ impl Connector {
                     secrets,
                 }))
             }
+            Transport::Builtin(builtin) => builtin.resolve(secret).map(Endpoint::Builtin),
         }
     }
 }
@@ -276,6 +282,8 @@ struct ConnectorFile {
     url: Option<String>,
     #[serde(default, deserialize_with = "present")]
     command: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    builtin: Option<String>,
     args: Option<Vec<String>>,
     cwd: Option<String>,
     env: Option<BTreeMap<String, String>>,
@@ -320,10 +328,16 @@ struct OAuthFile {
 #[serde(rename_all = "lowercase")]
 enum ConnectorType {
     Mcp,
+    Builtin,
 }
 
-/// Loads the named connector, returning None when it is absent.
-pub fn load(config_dir: &Path, name: &str) -> Result<Option<Connector>> {
+/// Loads the named connector, returning None when it is absent. `builtins` is
+/// the binary's registry of built-in connectors.
+pub fn load(
+    config_dir: &Path,
+    name: &str,
+    builtins: &[&'static dyn Builtin],
+) -> Result<Option<Connector>> {
     let filename = format!("{name}.yml");
     let mut components = Path::new(&filename).components();
     if name.is_empty()
@@ -341,16 +355,16 @@ pub fn load(config_dir: &Path, name: &str) -> Result<Option<Connector>> {
                 .with_context(|| format!("reading connector {name:?} ({})", path.display()));
         }
     };
-    parse(path, &data).map(Some)
+    parse(path, &data, builtins).map(Some)
 }
 
 /// Lists and validates all configured connectors without contacting their servers.
 /// Returns an error before yielding any names if a connector file cannot be loaded.
-pub fn list(config_dir: &Path) -> Result<Vec<String>> {
+pub fn list(config_dir: &Path, builtins: &[&'static dyn Builtin]) -> Result<Vec<String>> {
     let directory = config_dir.join("connectors");
     let names = list_names(&directory)?;
     for name in &names {
-        load(config_dir, name)?
+        load(config_dir, name, builtins)?
             .with_context(|| format!("connector {name:?} not found in {}", directory.display()))?;
     }
     Ok(names)
@@ -435,17 +449,19 @@ fn metadata_string<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_any(Text).map(Some)
 }
 
-fn parse(path: PathBuf, data: &str) -> Result<Connector> {
-    parse_file(&path, data).with_context(|| format!("invalid connector file {}", path.display()))
+fn parse(path: PathBuf, data: &str, builtins: &[&'static dyn Builtin]) -> Result<Connector> {
+    parse_file(&path, data, builtins)
+        .with_context(|| format!("invalid connector file {}", path.display()))
 }
 
-fn parse_file(path: &Path, data: &str) -> Result<Connector> {
+fn parse_file(path: &Path, data: &str, builtins: &[&'static dyn Builtin]) -> Result<Connector> {
     // YAML snippets may include credentials on lines next to the error.
     let options = serde_saphyr::options! { with_snippet: false, emit_comments: false };
     let ConnectorFile {
-        kind: ConnectorType::Mcp,
+        kind,
         url,
         command,
+        builtin,
         args,
         cwd,
         env,
@@ -470,6 +486,42 @@ fn parse_file(path: &Path, data: &str) -> Result<Connector> {
     let prerequisites = prerequisites
         .map(|value| process_literal(value, "metadata.prerequisites", true))
         .transpose()?;
+    if let ConnectorType::Builtin = kind {
+        let mcp_only = [
+            ("url", url.is_some()),
+            ("command", command.is_some()),
+            ("args", args.is_some()),
+            ("cwd", cwd.is_some()),
+            ("env", env.is_some()),
+            ("headers", headers.is_some()),
+            ("auth", auth.is_some()),
+        ];
+        if let Some((field, _)) = mcp_only.iter().find(|(_, set)| *set) {
+            bail!("{field} cannot be used with type: builtin");
+        }
+        let name = builtin.context("type: builtin needs `builtin: <name>`")?;
+        let connector = builtins
+            .iter()
+            .find(|connector| connector.name() == name)
+            .with_context(|| {
+                format!(
+                    "unknown built-in connector {name:?}; available: {}",
+                    builtin::names(builtins)
+                )
+            })?;
+        return Ok(Connector {
+            path: path.to_owned(),
+            transport: Transport::Builtin(BuiltinConnector {
+                connector: *connector,
+            }),
+            metadata: ConnectorMetadata {
+                source,
+                prerequisites,
+            },
+            require_access_token,
+        });
+    }
+    ensure!(builtin.is_none(), "builtin requires type: builtin");
     let transport = match (url, command) {
         (Some(url), None) => {
             ensure!(
@@ -667,6 +719,11 @@ fn parse_url(url: &str) -> Result<Url> {
 mod tests {
     use super::*;
 
+    /// Parses without built-in connectors; see `parses_builtin_connectors`.
+    fn parse(path: PathBuf, data: &str) -> Result<Connector> {
+        super::parse(path, data, &[])
+    }
+
     const FILE: &str = "deepwiki.yml";
     const VALID: &str = "type: mcp\nurl: https://mcp.deepwiki.com/mcp\n";
 
@@ -713,8 +770,7 @@ mod tests {
         );
         assert!(http.metadata.prerequisites.is_none());
 
-        let stdio = parse(
-            FILE.into(),
+        let stdio = parse(FILE.into(),
             "type: mcp\ncommand: fixture\nmetadata:\n  prerequisites: |\n    Pay $$10\n    Write $${var:path} to ${HOME}\n",
         )
         .unwrap();
@@ -757,8 +813,7 @@ mod tests {
 
     #[test]
     fn parses_stdio_and_resolves_only_environment_values() {
-        let connector = parse(
-            FILE.into(),
+        let connector = parse(FILE.into(),
             "type: mcp\ncommand: fixture\nargs: [mcp, '$$', '${HOME}']\ncwd: /work\nenv:\n  TOKEN: prefix-${secret:test.token}\n",
         ).unwrap();
         let Transport::Stdio(stdio) = &connector.transport else {
@@ -1107,6 +1162,85 @@ mod tests {
                 }
                 None => assert!(result.is_ok(), "{url}"),
             }
+        }
+    }
+
+    #[test]
+    fn parses_builtin_connectors() {
+        use builtin::tests::{Plain, Probe};
+
+        let builtins: &[&'static dyn Builtin] = &[&Probe, &Plain];
+        let data = "type: builtin\nbuiltin: plain\nrequire_access_token: true\nmetadata:\n  source: https://example.com\n";
+        let connector = super::parse(FILE.into(), data, builtins).unwrap();
+        let Transport::Builtin(builtin) = &connector.transport else {
+            panic!("expected a built-in connector");
+        };
+        assert_eq!(builtin.connector.name(), "plain");
+        assert!(connector.require_access_token);
+        assert_eq!(
+            connector.metadata.source.as_deref(),
+            Some("https://example.com")
+        );
+        let Endpoint::Builtin(endpoint) = connector.resolve(|_| unreachable!()).unwrap() else {
+            panic!("expected a built-in endpoint");
+        };
+        assert_eq!(endpoint.config.connector.name(), "plain");
+        assert!(
+            !super::parse(FILE.into(), "type: builtin\nbuiltin: probe\n", builtins)
+                .unwrap()
+                .require_access_token
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_builtin_connectors() {
+        use builtin::tests::{Plain, Probe};
+
+        let builtins: &[&'static dyn Builtin] = &[&Probe, &Plain];
+        for (data, registry, expected) in [
+            (
+                "type: builtin\nbuiltin: gmail\n",
+                builtins,
+                "unknown built-in connector \"gmail\"; available: plain, probe",
+            ),
+            (
+                "type: builtin\nbuiltin: plain\n",
+                &[],
+                "unknown built-in connector \"plain\"; available: none",
+            ),
+            ("type: builtin\n", builtins, "needs `builtin: <name>`"),
+            (
+                "type: mcp\nbuiltin: plain\ncommand: x\n",
+                builtins,
+                "builtin requires type: builtin",
+            ),
+            (
+                "type: builtin\nbuiltin: plain\nextra: 1\n",
+                builtins,
+                "unknown field `extra`",
+            ),
+        ] {
+            let error = super::parse(FILE.into(), data, registry).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(FILE), "{message}");
+            assert!(message.contains(expected), "{data}: {message}");
+        }
+        for field in [
+            "url: https://example.com",
+            "command: x",
+            "args: []",
+            "cwd: /",
+            "env: {}",
+            "headers: {}",
+            "auth: oauth",
+        ] {
+            let data = format!("type: builtin\nbuiltin: plain\n{field}\n");
+            let error = super::parse(FILE.into(), &data, builtins).unwrap_err();
+            let name = field.split(':').next().unwrap();
+            assert!(
+                format!("{error:#}").contains(&format!("{name} cannot be used with type: builtin")),
+                "{field}: {error:#}"
+            );
         }
     }
 

@@ -121,6 +121,12 @@ fn fingerprint(endpoint: &Endpoint) -> [u8; 32] {
                 field(value.as_bytes());
             }
         }
+        // The tools are compiled in, so the name is the whole key. A new
+        // binary's tools show after a day, or at once with `search --refresh`.
+        Endpoint::Builtin(endpoint) => {
+            field(b"builtin");
+            field(endpoint.config.connector.name().as_bytes());
+        }
         Endpoint::Stdio(endpoint) => {
             field(b"stdio");
             field(endpoint.config.command.as_bytes());
@@ -146,6 +152,7 @@ mod tests {
         parse(
             "test.yml".into(),
             &format!("type: mcp\nurl: {url}\nheaders:\n  Authorization: Bearer {token}\n"),
+            &[],
         )
         .unwrap()
         .resolve(|_| unreachable!())
@@ -187,6 +194,7 @@ mod tests {
             let endpoint = parse(
                 "test.yml".into(),
                 &format!("type: mcp\ncommand: {command}\nargs: [{args}]\ncwd: {cwd}\nenv: {{{name}: {value}}}"),
+                &[],
             ).unwrap().resolve(|_| unreachable!()).unwrap();
             fingerprint(&endpoint)
         };
@@ -203,6 +211,28 @@ mod tests {
         ] {
             assert_ne!(original, changed);
         }
+    }
+
+    #[test]
+    fn builtin_cache_keys_use_the_builtin_name() {
+        use crate::builtin::{
+            BuiltinConnector,
+            tests::{Plain, Probe},
+        };
+
+        let fingerprint_of = |connector| {
+            let endpoint = BuiltinConnector { connector }
+                .resolve(|_| Ok("secret".into()))
+                .unwrap();
+            fingerprint(&Endpoint::Builtin(endpoint))
+        };
+        assert_eq!(fingerprint_of(&Plain), fingerprint_of(&Plain));
+        assert_ne!(fingerprint_of(&Plain), fingerprint_of(&Probe));
+        let stdio = parse("test.yml".into(), "type: mcp\ncommand: plain\n", &[])
+            .unwrap()
+            .resolve(|_| unreachable!())
+            .unwrap();
+        assert_ne!(fingerprint_of(&Plain), fingerprint(&stdio));
     }
 
     #[test]

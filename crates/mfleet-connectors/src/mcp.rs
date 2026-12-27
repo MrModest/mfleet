@@ -16,11 +16,16 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::{HttpEndpoint, StdioEndpoint, oauth::LoginRequired, stdio::StdioSession};
+use crate::{
+    HttpEndpoint, StdioEndpoint,
+    builtin::{Builtin, BuiltinEndpoint, Context as BuiltinContext},
+    oauth::LoginRequired,
+    stdio::StdioSession,
+};
 
 pub use crate::stdio::StdioConfigError;
 
-pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
+pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -75,14 +80,19 @@ impl RequestKind {
     }
 }
 
-/// A connected MCP server. Nothing it returns, neither errors nor the server's
-/// replies, contains a secret value from the endpoint: those are replaced with
-/// `[redacted]`.
+/// A connected MCP server or built-in connector. Nothing it returns, neither
+/// errors nor the server's replies, contains a secret value from the endpoint:
+/// those are replaced with `[redacted]`.
 pub struct McpClient {
-    service: RunningService<RoleClient, ()>,
+    service: Service,
     redactor: Redactor,
     oauth: bool,
     stdio: Option<(StdioSession, StdioRequests)>,
+}
+
+enum Service {
+    Mcp(RunningService<RoleClient, ()>),
+    Builtin(&'static dyn Builtin, BuiltinContext),
 }
 
 #[derive(Clone, Default)]
@@ -154,11 +164,24 @@ impl McpClient {
             }
         };
         Ok(Self {
-            service,
+            service: Service::Mcp(service),
             redactor,
             oauth,
             stdio: None,
         })
+    }
+
+    /// "Connects" to a built-in connector, which runs in this process.
+    /// `state_dir` is mfleet's state directory, if it resolves.
+    pub fn connect_builtin(endpoint: &BuiltinEndpoint, state_dir: Option<&Path>) -> Self {
+        let connector = endpoint.config.connector;
+        let context = BuiltinContext::new(connector.name(), endpoint.values.clone(), state_dir);
+        Self {
+            service: Service::Builtin(connector, context),
+            redactor: Redactor::new(&endpoint.secrets),
+            oauth: false,
+            stdio: None,
+        }
     }
 
     pub async fn connect_stdio(
@@ -183,7 +206,7 @@ impl McpClient {
         .and_then(|result| result.map_err(anyhow::Error::from));
         match service {
             Ok(service) => Ok(Self {
-                service,
+                service: Service::Mcp(service),
                 redactor,
                 oauth: false,
                 stdio: Some((stdio, requests)),
@@ -248,9 +271,21 @@ impl McpClient {
     }
 
     async fn fetch_tools(&self) -> Result<Vec<Tool>> {
+        let service = match &self.service {
+            Service::Mcp(service) => service,
+            Service::Builtin(connector, context) => {
+                return self
+                    .builtin_request(
+                        connector.list_tools(context),
+                        DISCOVERY_TIMEOUT,
+                        "could not list built-in tools",
+                        "timed out listing built-in tools",
+                    )
+                    .await;
+            }
+        };
         // A server can be reachable without advertising tools.
-        if self
-            .service
+        if service
             .peer_info()
             .is_some_and(|info| info.capabilities.tools.is_none())
         {
@@ -258,7 +293,7 @@ impl McpClient {
         }
         self.request(
             RequestKind::Discovery,
-            self.service.list_all_tools(),
+            service.list_all_tools(),
             "could not list MCP tools",
             "timed out listing MCP tools",
         )
@@ -266,8 +301,22 @@ impl McpClient {
     }
 
     pub async fn call_tool(&self, name: String, args: JsonObject) -> Result<CallToolResult> {
+        let service = match &self.service {
+            Service::Mcp(service) => service,
+            Service::Builtin(connector, context) => {
+                let result = self
+                    .builtin_request(
+                        connector.call_tool(context, &name, args),
+                        TOOL_TIMEOUT,
+                        "built-in tool call failed",
+                        "timed out waiting for the built-in tool",
+                    )
+                    .await?;
+                return self.redactor.scrub(result);
+            }
+        };
         let request = CallToolRequestParams::new(name).with_arguments(args);
-        let peer = self.service.peer();
+        let peer = service.peer();
         let result = self
             .request(
                 RequestKind::Tool,
@@ -279,10 +328,26 @@ impl McpClient {
         self.redactor.scrub(result)
     }
 
+    /// Errors from a built-in connector are redacted like a server's.
+    async fn builtin_request<T>(
+        &self,
+        request: impl Future<Output = Result<T>>,
+        duration: Duration,
+        failure: &'static str,
+        elapsed: &'static str,
+    ) -> Result<T> {
+        wait_for_reply(None, duration, request, elapsed)
+            .await
+            .and_then(|result| result.context(failure))
+            .map_err(|error| self.redactor.error(error))
+    }
+
     pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        let Service::Mcp(service) = &mut self.service else {
+            return result;
+        };
         if let Some((stdio, requests)) = self.stdio.take() {
-            if let Err(error) = self
-                .service
+            if let Err(error) = service
                 .close()
                 .await
                 .context("could not close MCP connection")
@@ -294,10 +359,7 @@ impl McpClient {
                 .await
         } else {
             // Give the SDK time to close the HTTP session before the runtime exits.
-            let _ = self
-                .service
-                .close_with_timeout(Duration::from_secs(2))
-                .await;
+            let _ = service.close_with_timeout(Duration::from_secs(2)).await;
             result
         }
     }
@@ -496,6 +558,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::builtin::tests::{Plain, Probe};
 
     fn redactor() -> Redactor {
         Redactor::new(&["tok".into(), "tok%2Fen".into(), String::new()])
@@ -566,6 +629,61 @@ mod tests {
         );
         let clean = json!({"a": ["x"], "k": "v"});
         assert_eq!(redactor().scrub(clean.clone()).unwrap(), clean);
+    }
+
+    fn builtin(connector: &'static dyn Builtin) -> BuiltinEndpoint {
+        crate::builtin::BuiltinConnector { connector }
+            .resolve(|_| Ok("s3cret".into()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn builtin_replies_and_errors_are_redacted() {
+        let client = McpClient::connect_builtin(&builtin(&Probe), None);
+        let result = client.call_tool("any".into(), JsonObject::new()).await;
+        let result = client.finish(result).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["content"][0]["text"],
+            "token is [redacted]"
+        );
+        let error = client_tools(&builtin(&Probe)).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "could not list built-in tools: listing failed for [redacted]"
+        );
+    }
+
+    async fn client_tools(endpoint: &BuiltinEndpoint) -> Result<Vec<Tool>> {
+        let client = McpClient::connect_builtin(endpoint, None);
+        let tools = client.list_tools().await;
+        client.finish(tools).await
+    }
+
+    async fn call_error(endpoint: &BuiltinEndpoint) -> String {
+        let client = McpClient::connect_builtin(endpoint, None);
+        let result = client.call_tool("noop".into(), JsonObject::new()).await;
+        format!("{:#}", client.finish(result).await.unwrap_err())
+    }
+
+    #[tokio::test]
+    async fn builtin_tools_and_call_failures_pass_through() {
+        let tools = client_tools(&builtin(&Plain)).await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "noop");
+        assert_eq!(
+            call_error(&builtin(&Plain)).await,
+            "built-in tool call failed: plain has no tools"
+        );
+        // A secret added later, such as an access token, is redacted too.
+        let mut endpoint = crate::Endpoint::Builtin(builtin(&Plain));
+        endpoint.redact_secret("no tools".into());
+        let crate::Endpoint::Builtin(endpoint) = endpoint else {
+            unreachable!()
+        };
+        assert_eq!(
+            call_error(&endpoint).await,
+            "built-in tool call failed: plain has [redacted]"
+        );
     }
 
     #[test]
