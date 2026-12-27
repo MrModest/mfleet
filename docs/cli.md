@@ -31,6 +31,7 @@ mfleet
 │   ├── access <name>                     create an access token in your terminal
 │   │   ├── --expires-in <duration>       grant lifetime (default 24h)
 │   │   ├── --tool-matches <regexp>       filter by tool name
+│   │   ├── --tool-not-matches <regexp>   exclude by tool name
 │   │   └── --read-only                   require readOnlyHint: true
 │   ├── login <name>                      OAuth login in the browser
 │   ├── logout <name>                     delete the stored OAuth tokens
@@ -173,9 +174,9 @@ Run `mfleet connector access <name>` in your own terminal. Both stdin and stdout
 mfleet connector access gmail --expires-in 2h --tool-matches '^(get|list|search)_' --read-only
 ```
 
-mfleet fetches a fresh tool list using the connector's usual credentials, including any stored OAuth login or resolved secrets. By default the grant covers every tool in that list. The `--tool-matches` regular expression matches anywhere in a tool name unless you anchor it with `^` or `$`. For example, `get_` matches `forget_all_mail`. Use `^get_` to match names starting with `get_`.
+mfleet fetches a fresh tool list using the connector's usual credentials, including any stored OAuth login or resolved secrets. By default the grant covers every tool in that list. Use `--tool-matches` to include matching names and `--tool-not-matches` to exclude matching names. Exclusion takes precedence when a tool matches both. Both regular expressions match anywhere in a tool name unless you anchor them with `^` or `$`. For example, `get_` matches `forget_all_mail`. Use `^get_` to match names starting with `get_`. An invalid regular expression exits 2.
 
-`--read-only` selects tools whose server sets the MCP annotation `readOnlyHint` to `true`. When you supply both flags, each tool must pass both filters. mfleet lists the otherwise matching tools it skips on stderr when their hint is missing or false. It also reports when the server provides no `readOnlyHint` annotations at all. If nothing matches, the command exits 1 and creates no token. If a tool name contains a resolved credential, mfleet reports the problem and exits 4.
+`--read-only` selects tools whose server sets the MCP annotation `readOnlyHint` to `true`. A tool must pass every filter you supply. mfleet lists the otherwise matching tools it skips on stderr when their hint is missing or false. It also reports when the server provides no `readOnlyHint` annotations at all. If the filters leave no tools, the command exits 1 and creates no token. If a tool name contains a resolved credential, mfleet reports the problem and exits 4.
 
 The command prints the token, its UTC expiry time, and the exact names it allows. Give the token to the agent that needs it. The allowed names are fixed at creation, so a tool added or given a new name later requires a grant that includes that name. A token can be used repeatedly until it expires.
 

@@ -71,6 +71,11 @@ pub enum Command {
         /// For example, get_ also matches forget_all_mail. Use ^get_ to match names starting with get_.
         #[arg(long, value_name = "REGEXP")]
         tool_matches: Option<String>,
+        /// Exclude tools that match anywhere in the name unless anchored with ^ or $.
+        ///
+        /// For example, delete excludes undelete too. Use ^delete to exclude names starting with delete.
+        #[arg(long, value_name = "REGEXP")]
+        tool_not_matches: Option<String>,
         /// Allow only tools whose server sets readOnlyHint to true.
         #[arg(long)]
         read_only: bool,
@@ -168,10 +173,17 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             name,
             expires_in,
             tool_matches,
+            tool_not_matches,
             read_only,
         } => {
             access::require_terminal(io::stdin().is_terminal(), io::stdout().is_terminal())?;
-            access::run(&name, &expires_in, tool_matches.as_deref(), read_only)
+            access::run(
+                &name,
+                &expires_in,
+                tool_matches.as_deref(),
+                tool_not_matches.as_deref(),
+                read_only,
+            )
         }
         Command::Call {
             name: Some(name),

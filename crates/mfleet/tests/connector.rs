@@ -2071,6 +2071,73 @@ async fn access_help_explains_regexp_anchors() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Match anywhere in a tool name unless anchored with ^ or $"));
     assert!(stdout.contains("get_ also matches forget_all_mail"));
+    assert!(stdout.contains("--tool-not-matches <REGEXP>"));
+    assert!(
+        stdout
+            .contains("Exclude tools that match anywhere in the name unless anchored with ^ or $")
+    );
+}
+
+#[tokio::test]
+async fn access_combines_exclusion_with_the_other_filters() {
+    if !python3_available() {
+        return;
+    }
+    let config = serve().await;
+    add_to_connector(&config, ACCESS_REQUIRED);
+
+    let invalid = access_in_terminal(&config, "io", &["test", "--tool-not-matches", "["], 2).await;
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid --tool-not-matches regexp"));
+    assert!(!access_file(&config).exists());
+
+    let empty = access_in_terminal(&config, "io", &["test", "--tool-not-matches", ".*"], 1).await;
+    assert!(empty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no tools match"));
+    assert!(!access_file(&config).exists());
+
+    let exclusion =
+        access_in_terminal(&config, "io", &["test", "--tool-not-matches", "say"], 0).await;
+    assert!(exclusion.stderr.is_empty());
+    minted_access_token(&exclusion, "  \"brief\"\n  \"echo\"\n  \"leak\"\n");
+
+    let include_and_exclude = access_in_terminal(
+        &config,
+        "io",
+        &[
+            "test",
+            "--tool-matches",
+            "^(echo|essay)$",
+            "--tool-not-matches",
+            "cho",
+        ],
+        0,
+    )
+    .await;
+    assert!(include_and_exclude.stderr.is_empty());
+    let (token, _) = minted_access_token(&include_and_exclude, "  \"essay\"\n");
+    call_with_token(&config, "test", "echo", Some(&token), PAYLOAD, &[], 5).await;
+
+    let all_filters = access_in_terminal(
+        &config,
+        "io",
+        &[
+            "test",
+            "--tool-matches",
+            "^(echo|brief|essay|leak)$",
+            "--tool-not-matches",
+            "^(brief|essay)$",
+            "--read-only",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        all_filters.stderr,
+        b"warning: --read-only skipped \"leak\" because readOnlyHint is missing or false\n"
+    );
+    let (token, _) = minted_access_token(&all_filters, "  \"echo\"\n");
+    call_with_token(&config, "test", "echo", Some(&token), PAYLOAD, &[], 0).await;
 }
 
 #[tokio::test]
