@@ -43,6 +43,10 @@ mfleet
 └── mcp                                   run mfleet as a stdio MCP server (later)
 ```
 
+## List connectors
+
+`connector list` prints valid connector names in order, followed by any configuration problems and a command to inspect each broken connector. It exits 0 if at least one connector is valid or the directory is empty, and 3 if every connector is broken or the directory cannot be read. It does not decrypt secrets or contact servers.
+
 ## Connector files
 
 A connector is a YAML file at `<config dir>/connectors/<name>.yml`. The config dir is `$MFLEET_CONFIG_DIR`, else `$XDG_CONFIG_HOME/mfleet`, else `~/.config/mfleet`.

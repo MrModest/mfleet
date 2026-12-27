@@ -143,8 +143,13 @@ fn invalid_builtin_files_are_config_errors() {
             &["call", "ex", "echo", "{}"],
         ] {
             let output = run(&config, args, 3);
-            assert!(stderr(&output).contains("ex.yml"), "{}", stderr(&output));
-            assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+            let text = if args == ["list"] {
+                stdout(&output)
+            } else {
+                stderr(&output)
+            };
+            assert!(text.contains("ex.yml"), "{text}");
+            assert!(text.contains(expected), "{text}");
         }
         let search = run(&config, &["search", "time"], 3);
         assert!(stdout(&search).contains(expected), "{}", stdout(&search));

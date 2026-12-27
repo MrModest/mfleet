@@ -259,11 +259,18 @@ async fn invalid_connector_names_the_file() {
         "broken",
         "type: mcp\nurl: https://example.com\nunexpected: true\n",
     );
-    let output = run(&config, &["list"], None, 3).await;
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("broken.yml"), "{stderr}");
-    assert!(stderr.contains("unexpected"), "{stderr}");
+    let output = run(&config, &["list"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("valid\n\nConnector problems\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("broken.yml"), "{stdout}");
+    assert!(stdout.contains("unexpected"), "{stdout}");
+    assert!(
+        stdout.contains("Check: mfleet connector show broken"),
+        "{stdout}"
+    );
 }
 
 #[tokio::test]
@@ -1081,11 +1088,11 @@ async fn unknown_reference_namespace_is_a_config_error() {
     let config = serve_with_auth().await;
     add_to_connector(&config, "headers:\n  X-Domain: ${var:domain}\n");
     let output = run_without_sops(&config, &["list"], 3).await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("test.yml"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("test.yml"), "{stdout}");
     assert!(
-        stderr.contains("unknown reference namespace \"var\""),
-        "{stderr}"
+        stdout.contains("unknown reference namespace \"var\""),
+        "{stdout}"
     );
 }
 
@@ -2425,4 +2432,18 @@ async fn tool_help_redacts_a_supplied_token_without_checking_its_grant() {
     let output = call_with_token(&config, "test", "leak", Some(token), "{}", &["--help"], 0).await;
     assert!(String::from_utf8_lossy(&output.stdout).contains("Knows [redacted]"));
     assert!(!access_file(&config).exists());
+}
+
+#[tokio::test]
+async fn list_reports_unknown_builtin() {
+    let config = tempfile::tempdir().unwrap();
+    write_connector(config.path(), "broken", "type: builtin\nbuiltin: gmail\n");
+    let output = run(&config, &["list"], None, 3).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Connector problems"), "{stdout}");
+    assert!(stdout.contains("gmail"), "{stdout}");
+    assert!(
+        stdout.contains("Check: mfleet connector show broken"),
+        "{stdout}"
+    );
 }
