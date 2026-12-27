@@ -22,7 +22,7 @@ use mfleet_connectors::{
     },
     oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
-use mfleet_secrets::Secrets;
+use mfleet_secrets::{MissingSecret, Secrets};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -356,9 +356,17 @@ fn resolve_target(
     let path = connector.path.clone();
     let metadata = std::mem::take(&mut connector.metadata);
     let require_access_token = connector.require_access_token;
-    let endpoint = connector
-        .resolve(|key| secrets.get(key))
-        .code(Failure::Config)?;
+    let endpoint = connector.resolve(|key| secrets.get(key)).map_err(|error| {
+        if error.is::<MissingSecret>() {
+            let fix = SecretsFix {
+                message: format!("{error:#}"),
+                command: format!("sops {}", shell_path(secrets.path())),
+            };
+            (Failure::Config, fix.into())
+        } else {
+            (Failure::Config, error)
+        }
+    })?;
     let tokens = match &endpoint {
         Endpoint::Http(endpoint) if endpoint.config.auth.is_some() => {
             Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?)
@@ -407,10 +415,6 @@ impl Target {
         matches!(self.endpoint, Endpoint::Stdio(_))
     }
 
-    fn is_builtin(&self) -> bool {
-        matches!(self.endpoint, Endpoint::Builtin(_))
-    }
-
     fn cache_tools(&self, tools: &[Tool]) {
         let Some(cache) = &self.cache else {
             return;
@@ -439,6 +443,37 @@ fn metadata_command(name: &str, field: &str) -> String {
         format!("mfleet connector show --metadata={field} {argument}")
     } else {
         format!("mfleet connector show {argument} --metadata={field}")
+    }
+}
+
+/// A secret that is missing from the secrets file, with the command that
+/// opens the file for editing. Search shows the command as the fix.
+#[derive(Debug)]
+struct SecretsFix {
+    message: String,
+    command: String,
+}
+
+impl std::fmt::Display for SecretsFix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n  run: {}", self.message, self.command)
+    }
+}
+
+impl std::error::Error for SecretsFix {}
+
+/// A path as one shell word, quoted only when it needs to be.
+fn shell_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = !text.is_empty()
+        && !text.starts_with('-')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    if plain {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
     }
 }
 
@@ -969,4 +1004,20 @@ fn open_browser(url: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_path_quotes_only_when_needed() {
+        assert_eq!(
+            shell_path(Path::new("/home/a/.config/mfleet/secrets.sops.yml")),
+            "/home/a/.config/mfleet/secrets.sops.yml"
+        );
+        assert_eq!(shell_path(Path::new("/a b/it's")), "'/a b/it'\\''s'");
+        assert_eq!(shell_path(Path::new("-x")), "'-x'");
+        assert_eq!(shell_path(Path::new("")), "''");
+    }
 }

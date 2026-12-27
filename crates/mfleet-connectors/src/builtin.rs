@@ -7,7 +7,7 @@
 //! and any dependency in Cargo.toml that only it used.
 
 mod example;
-#[cfg(debug_assertions)]
+#[cfg(feature = "test-fixtures")]
 mod test_secrets;
 
 use std::{
@@ -25,8 +25,8 @@ use crate::mcp::{CallToolResult, JsonObject, Tool};
 /// Every built-in connector, by the name a connector file gives in `builtin:`.
 pub static BUILTINS: &[&dyn Builtin] = &[
     &example::Example,
-    // Only in debug builds, which the integration tests use.
-    #[cfg(debug_assertions)]
+    // Only when mfleet's tests build the binary.
+    #[cfg(feature = "test-fixtures")]
     &test_secrets::TestSecrets,
 ];
 
@@ -127,7 +127,7 @@ impl BuiltinConnector {
             let value = secret(&format!("connectors.builtin.{name}.{key}")).with_context(|| {
                 format!(
                     "built-in connector {name:?} needs {} under connectors.builtin.{name} \
-                     in the secrets file; add them with `sops <config dir>/secrets.sops.yml`",
+                     in the secrets file",
                     keys.join(", ")
                 )
             })?;
@@ -258,8 +258,7 @@ pub(crate) mod tests {
         assert_eq!(
             format!("{error:#}"),
             "built-in connector \"probe\" needs token under connectors.builtin.probe in the \
-             secrets file; add them with `sops <config dir>/secrets.sops.yml`: \
-             secret \"connectors.builtin.probe.token\" not found"
+             secrets file: secret \"connectors.builtin.probe.token\" not found"
         );
     }
 

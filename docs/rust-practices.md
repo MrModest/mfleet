@@ -18,7 +18,7 @@ Use `anyhow` in the binary. Libraries can start with `anyhow`; use `thiserror` w
 
 ## Async
 
-Libraries may expose `async fn` without starting a runtime. In production, the binary starts a current-thread Tokio runtime only for commands that talk to a server over HTTP or stdio. This keeps other commands from paying for runtime startup.
+Libraries may expose `async fn` without starting a runtime. In production, the binary starts a current-thread Tokio runtime only for commands that talk to a server over HTTP or stdio, or that list or call a built-in connector's tools. This keeps other commands from paying for runtime startup.
 
 ## Tests
 

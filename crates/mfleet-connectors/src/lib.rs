@@ -284,9 +284,14 @@ struct ConnectorFile {
     command: Option<String>,
     #[serde(default, deserialize_with = "present")]
     builtin: Option<String>,
-    args: Option<Vec<String>>,
-    cwd: Option<String>,
-    env: Option<BTreeMap<String, String>>,
+    // `Some(None)` is an explicit null, which a stdio or HTTP connector
+    // treats as absent and a built-in connector rejects.
+    #[serde(default, deserialize_with = "present")]
+    args: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "present")]
+    cwd: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    env: Option<Option<BTreeMap<String, String>>>,
     #[serde(default, deserialize_with = "present")]
     headers: Option<BTreeMap<String, String>>,
     #[serde(default, deserialize_with = "present")]
@@ -517,6 +522,7 @@ fn parse_file(path: &Path, data: &str, builtins: &[&'static dyn Builtin]) -> Res
         });
     }
     ensure!(builtin.is_none(), "builtin requires type: builtin");
+    let (args, cwd, env) = (args.flatten(), cwd.flatten(), env.flatten());
     let transport = match (url, command) {
         (Some(url), None) => {
             ensure!(
@@ -1161,6 +1167,19 @@ mod tests {
     }
 
     #[test]
+    fn mcp_connectors_treat_null_process_settings_as_absent() {
+        for field in ["args", "cwd", "env"] {
+            let stdio = parse(
+                FILE.into(),
+                &format!("type: mcp\ncommand: x\n{field}: null\n"),
+            );
+            assert!(stdio.is_ok(), "{field}: {:#}", stdio.unwrap_err());
+            let http = parse(FILE.into(), &format!("{VALID}{field}: null\n"));
+            assert!(http.is_ok(), "{field}: {:#}", http.unwrap_err());
+        }
+    }
+
+    #[test]
     fn parses_builtin_connectors() {
         use builtin::tests::{Plain, Probe};
 
@@ -1224,8 +1243,11 @@ mod tests {
             "url: https://example.com",
             "command: x",
             "args: []",
+            "args: null",
             "cwd: /",
+            "cwd: null",
             "env: {}",
+            "env: null",
             "headers: {}",
             "auth: oauth",
         ] {

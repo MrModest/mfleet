@@ -76,7 +76,7 @@ connectors:
 
 A connector declares the keys it needs in `secret_keys`. When a command uses the connector, mfleet reads `connectors.builtin.<name>.<key>` for each declared key, through the same `Secrets` value as `${secret:...}` references. The connector gets only those values, through `Context::secret`, and never sees the rest of the file. A connector that declares no keys never decrypts the file. sops still runs at most once per command, and the values join the redaction list, so they are replaced with `[redacted]` in tool lists, results and errors.
 
-A missing key or a failed decryption fails that connector alone with a config error (exit 3). The message names the connector's keys and the command that edits the file. In search, the failure is a `config` problem for that connector, and the other connectors are still searched.
+A missing key fails that connector alone with a config error (exit 3). The message names the connector's keys and gives `run: sops <path>` with the real, shell-quoted path to the secrets file, and search puts that command in the problem's `fix`. A missing `${secret:...}` key in an MCP connector file gets the same command. A secrets file that cannot be decrypted is a file-wide problem: every connector that needs a secret from it fails with sops's error, and its fix is `mfleet connector show <name>`, because editing a key cannot help. `Secrets` keeps a failed decryption as well as a successful one, so sops runs at most once per command either way. The other connectors are still searched.
 
 We considered handing each connector its decrypted `connectors.builtin.<name>` subtree. Declared keys are simpler: the framework can name the missing keys in the error, a connector cannot read a key by accident, and `mfleet-secrets` needs nothing new.
 
@@ -109,7 +109,7 @@ To add one, create `src/builtin/<name>.rs` in `mfleet-connectors` with a type th
 
 `builtin/example.rs` (`builtin: example`) has an `echo` tool and a read-only `now` tool. It is registered in release builds too: the binary's integration tests run the compiled binary, which does not link dev-dependencies, and a Cargo feature would be off in `cargo test --workspace`. It reads no secrets, writes no state and contacts nothing. It can be removed as above once a real connector covers the framework in tests.
 
-`builtin/test_secrets.rs` (`builtin: test-secrets`) needs the secret `token` and quotes it back, so the integration tests can check the secrets path through the binary with a real sops file. It is registered only when `debug_assertions` is on, which is the profile the tests use, so release builds do not include it. Tests that need it skip under `--release`.
+`builtin/test_secrets.rs` (`builtin: test-secrets`) needs the secret `token` and quotes it back, so the integration tests can check the secrets path through the binary with a real sops file. It is registered only with the `test-fixtures` feature of `mfleet-connectors`. Only the binary's `[dev-dependencies]` enable that feature, and Cargo unifies dev-dependency features into the build only when it builds test targets, so `cargo test` and cargo-mutants put the fixture in the binary they run while `cargo build` and `cargo install` leave it out. `debug_assertions` was rejected because it would put the fixture in every ordinary debug build. After `cargo test`, `target/debug/mfleet` includes the fixture until the next `cargo build`.
 
 ## Consequences
 

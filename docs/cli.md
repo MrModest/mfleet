@@ -113,9 +113,20 @@ builtin: example
 require_access_token: true
 ```
 
-A built-in connector file takes only `type`, `builtin`, `metadata` and `require_access_token`. Any other key is a config error, and so is `builtin` in an `mcp` file. An unknown name is a config error that lists the available ones, for example `unknown built-in connector "gmail"; available: example`. The only built-in connector so far is `example`, which has an `echo` tool and a read-only `now` tool that returns the current Unix time. Debug builds also include `test-secrets`, which the tests use.
+A built-in connector file takes only `type`, `builtin`, `metadata` and `require_access_token`. Any other key is a config error, and so is `builtin` in an `mcp` file. An unknown name is a config error that lists the available ones, for example `unknown built-in connector "gmail"; available: example`. The only built-in connector so far is `example`, which has an `echo` tool and a read-only `now` tool that returns the current Unix time. The tests also build in `test-secrets`, which `cargo build` leaves out.
 
-Built-in connectors work with `list`, `show`, `call`, `search` and `access` like MCP connectors, with the same exit codes. `show` prints `Type: builtin` and `Built-in: <name>`. A tool name the connector does not list exits 4 with `built-in tool call failed: unknown tool "<name>"`, as an MCP server's protocol error does. Any other failure of the connector also exits 4 with `built-in tool call failed: <reason>`. A tool that runs and reports an error exits 1. Search never caches built-in tool lists: they come from the mfleet binary and cost nothing to list, so new tools show up as soon as mfleet is upgraded. `login` and `logout` are config errors, because built-in connectors do not use `auth: oauth`.
+Built-in connectors work with `list`, `show`, `call`, `search` and `access` like MCP connectors. `show` prints `Type: builtin` and `Built-in: <name>`. Their exit codes match the MCP ones:
+
+| Operation | Outcome | Exit |
+|---|---|---|
+| Any command that loads the connector | A missing or undecryptable secret, or an invalid connector file | 3 |
+| `call` | The tool runs and reports an error | 1 |
+| `call` | A tool name the connector does not list: `built-in tool call failed: unknown tool "<name>"`, as an MCP server's protocol error | 4 |
+| `call` | Another failure of the connector: `built-in tool call failed: <reason>` | 4 |
+| `call <name> <tool> --help` | A tool name the connector does not list: `unknown tool "<name>"` | 2 |
+| `show`, `call --help`, `access`, `search` | The connector cannot list its tools: `could not list built-in tools: <reason>` | 4 |
+
+Search never caches built-in tool lists: they come from the mfleet binary and cost nothing to list, so new tools show up as soon as mfleet is upgraded. `login` and `logout` are config errors, because built-in connectors do not use `auth: oauth`.
 
 A built-in connector that needs credentials, such as an OAuth client ID, reads them from the [secrets file](#secrets-file) under `connectors.builtin.<name>`. It can only read the keys it declares and never sees any other secret. A connector that keeps state on this host, such as login tokens, keeps it in `<state dir>/builtin/<name>/`.
 
@@ -162,9 +173,16 @@ connectors:
       client_secret: ...
 ```
 
-If a declared key is missing, that connector fails with a config error that names its keys, for example ``built-in connector "gmail" needs client_id, client_secret under connectors.builtin.gmail in the secrets file; add them with `sops <config dir>/secrets.sops.yml`: secret "connectors.builtin.gmail.client_id" not found in <path>``. Other connectors keep working, and search reports the failure as a `config` problem.
+If a declared key is missing, that connector fails with a config error that names its keys and the command that opens the file for editing:
 
-mfleet runs `sops --decrypt` only when a command loads a connector that references a secret, or a built-in connector that declares one. A command keeps one decrypted copy, so it runs sops at most once. `connector list` never decrypts. Decrypted values stay in memory: mfleet does not write them to disk or print them. Anything it prints from the server or a library, such as tool results, tool descriptions, and error messages, has resolved secret values replaced with `[redacted]`. This includes the percent-encoded form of a secret inserted into a URL. A referenced key must hold a string. Keys that contain a dot cannot be referenced.
+```
+error: built-in connector "gmail" needs client_id, client_secret under connectors.builtin.gmail in the secrets file: secret "connectors.builtin.gmail.client_id" not found in /home/me/.config/mfleet/secrets.sops.yml
+  run: sops /home/me/.config/mfleet/secrets.sops.yml
+```
+
+Other connectors keep working, and search reports the failure as a `config` problem with the `sops` command as its fix. A missing `${secret:...}` key, or a missing secrets file, gets the same `run: sops <path>` line. A secrets file that cannot be decrypted is different: it fails every connector that needs a secret from it, with sops's error, and editing a key does not fix it.
+
+mfleet runs `sops --decrypt` only when a command loads a connector that references a secret, or a built-in connector that declares one. A command keeps one decrypted copy, or the decryption error, so it runs sops at most once, even when sops fails. `connector list` never decrypts. Decrypted values stay in memory: mfleet does not write them to disk or print them. Anything it prints from the server or a library, such as tool results, tool descriptions, and error messages, has resolved secret values replaced with `[redacted]`. This includes the percent-encoded form of a secret inserted into a URL. A referenced key must hold a string. Keys that contain a dot cannot be referenced.
 
 ## OAuth
 
@@ -253,8 +271,8 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 0 | Success |
 | 1 | The tool or operation reported an error, such as an MCP result with `isError: true` or `connector access` finding no tools that match the filters |
 | 2 | Usage error: bad arguments, an invalid payload, or `connector access` without terminal stdin and stdout |
-| 3 | Config error: unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
-| 4 | Connector unreachable, an MCP protocol failure, or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
+| 3 | Config error: unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
+| 4 | Connector unreachable, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
 | 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
 
 Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits.

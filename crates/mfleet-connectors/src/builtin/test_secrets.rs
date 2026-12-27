@@ -1,6 +1,7 @@
 //! A built-in connector for the integration tests of the secrets path. It
-//! exists only in debug builds. Its one tool quotes its secret back, so the
-//! tests can check that mfleet redacts it.
+//! exists only with the `test-fixtures` feature, which mfleet's
+//! dev-dependencies enable. Its one tool quotes its secret back, so the tests
+//! can check that mfleet redacts it.
 
 use crate::{
     builtin::{Builtin, Context, async_trait},

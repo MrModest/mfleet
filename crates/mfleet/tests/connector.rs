@@ -944,8 +944,8 @@ async fn missing_secret_names_the_key_and_file() {
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!(
-                "error: secret \"test.token\" not found in {}\n",
-                path.display()
+                "error: secret \"test.token\" not found in {path}\n  run: sops {path}\n",
+                path = path.display()
             )
         );
     }
@@ -1060,8 +1060,8 @@ async fn secret_reference_without_a_secrets_file_is_a_config_error() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "error: secret \"test.token\" is referenced, but the secrets file {} does not exist\n",
-            config.path().join("secrets.sops.yml").display()
+            "error: secret \"test.token\" is referenced, but the secrets file {path} does not exist\n  run: sops {path}\n",
+            path = config.path().join("secrets.sops.yml").display()
         )
     );
 }

@@ -125,11 +125,7 @@ fn invalid_builtin_files_are_config_errors() {
     for (yaml, expected) in [
         (
             "type: builtin\nbuiltin: gmail\n",
-            if cfg!(debug_assertions) {
-                "unknown built-in connector \"gmail\"; available: example, test-secrets"
-            } else {
-                "unknown built-in connector \"gmail\"; available: example"
-            },
+            "unknown built-in connector \"gmail\"; available: example, test-secrets",
         ),
         (
             "type: builtin\nbuiltin: example\nurl: https://example.com\n",
@@ -275,22 +271,12 @@ fn write_secrets(config: &TempDir, yaml: &str) -> bool {
     true
 }
 
-/// `test-secrets` needs `token`. It exists only in debug builds, and tests
-/// share the binary's profile.
+/// `test-secrets` needs `token`. Only the binary that `cargo test` builds has
+/// it; see the `test-fixtures` feature of mfleet-connectors.
 const TEST_SECRETS: &str = "type: builtin\nbuiltin: test-secrets\n";
-
-fn test_secrets_available() -> bool {
-    if !cfg!(debug_assertions) {
-        eprintln!("skipping: test-secrets exists only in debug builds");
-    }
-    cfg!(debug_assertions)
-}
 
 #[test]
 fn a_missing_builtin_secret_fails_only_that_connector() {
-    if !test_secrets_available() {
-        return;
-    }
     let config = config_with(TEST_SECRETS);
     fs::write(config.path().join("connectors/other.yml"), EXAMPLE).unwrap();
     // A token outside the connector's namespace must not be used.
@@ -301,8 +287,8 @@ fn a_missing_builtin_secret_fails_only_that_connector() {
     }
     let call = run(&config, &["call", "ex", "reveal", "{}"], 3);
     let expected = format!(
-        "error: built-in connector \"test-secrets\" needs token under connectors.builtin.test-secrets in the secrets file; add them with `sops <config dir>/secrets.sops.yml`: secret \"connectors.builtin.test-secrets.token\" not found in {}\n",
-        config.path().join("secrets.sops.yml").display()
+        "error: built-in connector \"test-secrets\" needs token under connectors.builtin.test-secrets in the secrets file: secret \"connectors.builtin.test-secrets.token\" not found in {path}\n  run: sops {path}\n",
+        path = config.path().join("secrets.sops.yml").display()
     );
     assert_eq!(stderr(&call), expected);
 
@@ -313,20 +299,90 @@ fn a_missing_builtin_secret_fails_only_that_connector() {
     assert_eq!(problems.len(), 1, "{report}");
     assert_eq!(problems[0]["connector"], "ex");
     assert_eq!(problems[0]["kind"], "config");
+    let path = config.path().join("secrets.sops.yml");
+    assert_eq!(
+        problems[0]["reason"],
+        format!(
+            "built-in connector \"test-secrets\" needs token under connectors.builtin.test-secrets in the secrets file: secret \"connectors.builtin.test-secrets.token\" not found in {}",
+            path.display()
+        )
+    );
+    assert_eq!(problems[0]["fix"], format!("sops {}", path.display()));
+    let text = run(&config, &["search", "unix time"], 0);
     assert!(
-        problems[0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("needs token under connectors.builtin.test-secrets"),
-        "{report}"
+        stdout(&text).contains(&format!("    Run: sops {}\n", path.display())),
+        "{}",
+        stdout(&text)
     );
 }
 
 #[test]
-fn a_builtin_secret_reaches_its_connector_and_is_redacted() {
-    if !test_secrets_available() {
-        return;
+#[cfg(unix)]
+fn a_failed_decryption_runs_sops_once_and_fails_each_connector_that_needs_it() {
+    let config = config_with(TEST_SECRETS);
+    let connectors = config.path().join("connectors");
+    fs::write(connectors.join("other.yml"), EXAMPLE).unwrap();
+    fs::write(
+        connectors.join("remote.yml"),
+        "type: mcp\nurl: https://example.invalid/${secret:remote.path}\n",
+    )
+    .unwrap();
+    fs::write(config.path().join("secrets.sops.yml"), "encrypted").unwrap();
+    // A stand-in for sops that counts its runs and cannot decrypt.
+    let bin = config.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let runs = config.path().join("runs");
+    let script = format!(
+        "#!/bin/sh\necho run >> '{}'\necho 'no matching key' >&2\nexit 1\n",
+        runs.display()
+    );
+    let status = Command::new("sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+        .arg(&script)
+        .arg(bin.join("sops"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mfleet"));
+    configure(&mut command, config.path());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let search = command
+        .env("PATH", path)
+        .args(["connector", "search", "unix time", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(search.status.code(), Some(0), "{search:?}");
+    let report: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(report["results"][0]["connector"], "other");
+    let problems = report["problems"].as_array().unwrap();
+    let names: Vec<_> = problems
+        .iter()
+        .map(|problem| &problem["connector"])
+        .collect();
+    assert_eq!(names, ["ex", "remote"], "{report}");
+    for problem in problems {
+        assert_eq!(problem["kind"], "config");
+        assert!(
+            problem["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no matching key"),
+            "{report}"
+        );
+        // A file that cannot be decrypted is not fixed by editing a key.
+        assert!(
+            problem["fix"]
+                .as_str()
+                .unwrap()
+                .starts_with("mfleet connector show")
+        );
     }
+    assert_eq!(fs::read_to_string(runs).unwrap(), "run\n");
+}
+
+#[test]
+fn a_builtin_secret_reaches_its_connector_and_is_redacted() {
     let config = config_with(TEST_SECRETS);
     let secrets = format!("connectors:\n  builtin:\n    test-secrets:\n      token: {TOKEN}\n");
     if !write_secrets(&config, &secrets) {
