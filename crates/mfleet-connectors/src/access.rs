@@ -174,6 +174,20 @@ mod tests {
         assert_eq!(grant.expires_at - grant.created_at, TimeDelta::hours(2));
     }
 
+    #[test]
+    fn read_treats_only_a_missing_file_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        assert!(read(&path).unwrap().is_empty());
+
+        // An unreadable store must not look empty, or the next mint would replace it.
+        fs::create_dir(&path).unwrap();
+        let Err(error) = read(&path) else {
+            panic!("reading a directory succeeded");
+        };
+        assert!(format!("{error:#}").contains("could not read"), "{error:#}");
+    }
+
     fn past_grant(now: DateTime<Utc>) -> Grant {
         Grant {
             connector: "mail".into(),
