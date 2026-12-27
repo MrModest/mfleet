@@ -355,7 +355,7 @@ fn check_login(target: &Target) -> CliResult<()> {
         return Ok(());
     };
     match tokens.state() {
-        Ok(LoginState::LoginRequired) => Err((Failure::Login, anyhow!(LOGIN_REQUIRED))),
+        Ok(LoginState::LoginRequired) => Err((Failure::Authorization, anyhow!(LOGIN_REQUIRED))),
         Ok(_) => Ok(()),
         // The error may quote the token file, so it says only that it failed.
         Err(_) => Err((
@@ -370,14 +370,14 @@ const LOGIN_REQUIRED: &str = "login required: no valid authorization is stored";
 fn connector_reason(kind: Failure, error: &anyhow::Error) -> String {
     match kind {
         // The error carries the fix, which has a field of its own.
-        Failure::Login => LOGIN_REQUIRED.into(),
+        Failure::Authorization => LOGIN_REQUIRED.into(),
         _ => problem_reason(error),
     }
 }
 
 fn kind_name(kind: Failure) -> &'static str {
     match kind {
-        Failure::Login => "login_required",
+        Failure::Authorization => "login_required",
         Failure::Connection => "unreachable",
         Failure::Config => "config",
         Failure::Operation => "cache",
@@ -423,7 +423,7 @@ fn connector_fix(kind: Failure, name: &str) -> Fix {
         Failure::Config | Failure::Connection => {
             Fix::new("Check", format!("mfleet connector show {name}"))
         }
-        Failure::Login => Fix::new("Run", format!("mfleet connector login {name}")),
+        Failure::Authorization => Fix::new("Run", format!("mfleet connector login {name}")),
     }
 }
 
@@ -477,7 +477,7 @@ fn write_report(query: &str, report: &Report<'_>, json: bool) -> io::Result<()> 
                     "cached"
                 };
                 let login = match problem.kind {
-                    Failure::Login => " Login is required.",
+                    Failure::Authorization => " Login is required.",
                     _ => "",
                 };
                 writeln!(

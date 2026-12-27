@@ -1,3 +1,4 @@
+pub mod access;
 pub mod cache;
 pub mod mcp;
 pub mod oauth;
@@ -25,6 +26,7 @@ pub struct Connector {
     pub path: PathBuf,
     pub transport: Transport,
     pub metadata: ConnectorMetadata,
+    pub require_access_token: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,6 +79,16 @@ pub(crate) struct OAuthClient {
 pub enum Endpoint {
     Http(HttpEndpoint),
     Stdio(StdioEndpoint),
+}
+
+impl Endpoint {
+    /// Registers a secret for redaction only, without sending it to the server.
+    pub fn redact_secret(&mut self, secret: String) {
+        match self {
+            Self::Http(endpoint) => endpoint.secrets.push(secret),
+            Self::Stdio(endpoint) => endpoint.secrets.push(secret),
+        }
+    }
 }
 
 pub struct StdioEndpoint {
@@ -273,6 +285,8 @@ struct ConnectorFile {
     auth: Option<Option<AuthFile>>,
     #[serde(default, deserialize_with = "present")]
     metadata: Option<ConnectorMetadata>,
+    #[serde(default)]
+    require_access_token: bool,
 }
 
 /// `auth: oauth`, or `auth: {oauth: {client_id: ..., client_secret: ...}}`.
@@ -422,16 +436,10 @@ fn metadata_string<'de, D: serde::Deserializer<'de>>(
 }
 
 fn parse(path: PathBuf, data: &str) -> Result<Connector> {
-    let (transport, metadata) =
-        parse_file(data).with_context(|| format!("invalid connector file {}", path.display()))?;
-    Ok(Connector {
-        path,
-        transport,
-        metadata,
-    })
+    parse_file(&path, data).with_context(|| format!("invalid connector file {}", path.display()))
 }
 
-fn parse_file(data: &str) -> Result<(Transport, ConnectorMetadata)> {
+fn parse_file(path: &Path, data: &str) -> Result<Connector> {
     // YAML snippets may include credentials on lines next to the error.
     let options = serde_saphyr::options! { with_snippet: false, emit_comments: false };
     let ConnectorFile {
@@ -444,6 +452,7 @@ fn parse_file(data: &str) -> Result<(Transport, ConnectorMetadata)> {
         headers,
         auth,
         metadata,
+        require_access_token,
     } = serde_saphyr::from_str_with_options(data, options)?;
     let ConnectorMetadata {
         source,
@@ -507,13 +516,15 @@ fn parse_file(data: &str) -> Result<(Transport, ConnectorMetadata)> {
         }
         _ => bail!("exactly one of url or command is required"),
     }?;
-    Ok((
+    Ok(Connector {
+        path: path.to_owned(),
         transport,
-        ConnectorMetadata {
+        metadata: ConnectorMetadata {
             source,
             prerequisites,
         },
-    ))
+        require_access_token,
+    })
 }
 
 fn process_literal(value: String, field: &str, dollar_escapes: bool) -> Result<String> {

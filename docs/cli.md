@@ -26,7 +26,12 @@ mfleet
 │   │   ├── --help                        description + input schema
 │   │   ├── '<json>'                      inline payload
 │   │   ├── -                             payload from stdin
+│   │   ├── --access-token <token>        grant for a connector that requires one
 │   │   └── --json                        raw MCP result
+│   ├── access <name>                     create an access token in your terminal
+│   │   ├── --expires-in <duration>       grant lifetime (default 24h)
+│   │   ├── --tool-matches <regexp>       filter by tool name
+│   │   └── --read-only                   require readOnlyHint: true
 │   ├── login <name>                      OAuth login in the browser
 │   ├── logout <name>                     delete the stored OAuth tokens
 │   ├── add <name> …                      (later)
@@ -60,6 +65,7 @@ headers:
 | `headers` | no | HTTP only. Headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
 | `auth` | no | HTTP only. Set to `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header, and the `url` must then use HTTPS (plain HTTP only to `localhost` or a loopback address) and contain no references. |
 | `metadata` | no | HTTP or stdio. A map with up to two keys, `source` for a single-line string and `prerequisites` for setup instructions that may span several lines. Unknown keys and references are config errors. Use `$$` for a literal `$`. |
+| `require_access_token` | no | HTTP or stdio. Set to `true` to require an [access token](#connector-access-tokens) for tool calls. Defaults to `false`. |
 
 `connector show` prints `url` and `headers` as written, with references unresolved. For an OAuth client secret it prints only `configured`.
 
@@ -157,6 +163,28 @@ The file holds, for every OAuth connector, the URL the login was granted for, th
 
 Access tokens, refresh tokens, and a client secret are redacted from output like any other secret.
 
+## Connector access tokens
+
+Set `require_access_token: true` in an HTTP or stdio connector file to make an agent ask you for a grant before it calls a tool. This is a guardrail for well-meaning agents. It provides no security boundary against a process that can create a terminal or edit your files.
+
+Run `mfleet connector access <name>` in your own terminal. Both stdin and stdout must be terminals. The command exits 2 if either stream is redirected and exits 3 if the connector has access tokens disabled. A grant defaults to 24 hours. Use `--expires-in` with a positive whole number of minutes, hours, or days, for example `30m`, `2h`, or `1d`.
+
+```sh
+mfleet connector access gmail --expires-in 2h --tool-matches '^(get|list|search)_' --read-only
+```
+
+mfleet fetches a fresh tool list using the connector's usual credentials, including any stored OAuth login or resolved secrets. By default the grant covers every tool in that list. `--tool-matches` applies a regular expression to the full tool name. `--read-only` selects tools whose server sets the MCP annotation `readOnlyHint` to `true`. When you supply both flags, each tool must pass both filters. If nothing matches, the command exits 1 and creates no token. With `--read-only`, it reports when the server provides no `readOnlyHint` annotations. If a tool name contains a resolved credential, mfleet reports the problem and refuses to store that list.
+
+The command prints the token, its UTC expiry time, and the exact names it allows. Give the token to the agent that needs it. The allowed names are fixed at creation, so a tool added or given a new name later requires a grant that includes that name. A token can be used repeatedly until it expires.
+
+```sh
+mfleet connector call gmail search_messages --access-token "$token" '{"query":"is:unread"}'
+```
+
+If a protected call has no usable token for that connector and tool, mfleet exits 5 before contacting the server. The error names the connector and gives the command the user can run to create a token. If the connector has access tokens disabled, mfleet ignores the flag for authorization. Supplied token values are redacted from output and server logs. `connector show` reports when tool calls require a token. Listing connectors, searching tools, reading metadata, and requesting tool help work without one.
+
+The grant file is `<state dir>/access-tokens.yml`, alongside [the OAuth token file](#token-file). It holds a SHA-256 digest of each token, the connector name, the allowed tool names, and the creation and expiry times. It holds no plaintext tokens and needs no sops setup. mfleet removes expired entries when it checks or writes the file. It takes an exclusive lock on `access-tokens.yml.lock` and writes updates to a temporary file with mode 0600 before renaming it into place.
+
 ## Search connector tools
 
 Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other matches give more weight to rarer words, words in names, and complete words. Prefixes of at least three characters can match, so `issue` also finds `list_issues`. Search ignores common words such as `a` and `the` when scoring. Each result shows the connector, tool name, and the first sentence of the description, cut to 120 characters with `…` if longer; `--json` has the first line of the description uncut. `connector show` and `connector call <name> <tool> --help` print the whole description. `--limit N` defaults to 10 and limits matches only.
@@ -184,10 +212,10 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | The tool or operation ran and reported an error (for example an MCP result with `isError: true`) |
-| 2 | Usage error: bad arguments or an invalid payload |
-| 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
+| 1 | The tool or operation reported an error, such as an MCP result with `isError: true` or `connector access` finding no tools that match the filters |
+| 2 | Usage error: bad arguments, an invalid payload, or `connector access` without terminal stdin and stdout |
+| 3 | Config error: unknown connector, an invalid connector file (including a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>` |
 | 4 | Connector unreachable, an MCP protocol failure, or an OAuth token refresh that failed for a reason other than a rejected refresh token. When a server without `auth: oauth` answers HTTP 401 or 403, the message says the token may be wrong or expired |
-| 5 | Authorization required: an OAuth connector has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. The message says to run `mfleet connector login <name>`. `connector search` exits 5 only when no tool list could be searched and a connector needs a login; the problem on stdout gives the same command |
+| 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
 
 Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits.

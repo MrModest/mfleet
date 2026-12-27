@@ -231,6 +231,23 @@ impl McpClient {
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
+        self.redactor.scrub(self.fetch_tools().await?)
+    }
+
+    /// Grants need exact tool names. A redacted name must never become an
+    /// allowed name in its own right.
+    pub async fn list_tools_for_access(&self) -> Result<Vec<Tool>> {
+        let tools = self.fetch_tools().await?;
+        anyhow::ensure!(
+            tools
+                .iter()
+                .all(|tool| self.redactor.text(&tool.name).is_none()),
+            "a tool name contains a credential and cannot be used in an access grant"
+        );
+        self.redactor.scrub(tools)
+    }
+
+    async fn fetch_tools(&self) -> Result<Vec<Tool>> {
         // A server can be reachable without advertising tools.
         if self
             .service
@@ -239,15 +256,13 @@ impl McpClient {
         {
             return Ok(Vec::new());
         }
-        let tools = self
-            .request(
-                RequestKind::Discovery,
-                self.service.list_all_tools(),
-                "could not list MCP tools",
-                "timed out listing MCP tools",
-            )
-            .await?;
-        self.redactor.scrub(tools)
+        self.request(
+            RequestKind::Discovery,
+            self.service.list_all_tools(),
+            "could not list MCP tools",
+            "timed out listing MCP tools",
+        )
+        .await
     }
 
     pub async fn call_tool(&self, name: String, args: JsonObject) -> Result<CallToolResult> {

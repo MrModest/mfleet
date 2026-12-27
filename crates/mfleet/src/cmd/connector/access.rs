@@ -1,0 +1,255 @@
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use chrono::{TimeDelta, Utc};
+use mfleet_connectors::{
+    access::{self, Authorization},
+    mcp::{Shutdown, Tool},
+};
+use mfleet_secrets::Secrets;
+use regex::Regex;
+
+use super::{
+    CliResult, Failure, ResultExt, Target, config_dir, connect, connector_failure, read_connector,
+    resolve_target, shell_arg, state_dir,
+};
+
+pub(super) fn require_terminal(stdin: bool, stdout: bool) -> CliResult<()> {
+    (stdin && stdout)
+        .then_some(())
+        .context("mfleet connector access is meant for the user to run in their own terminal")
+        .code(Failure::Usage)
+}
+
+pub(super) fn run(
+    name: &str,
+    expires_in: &str,
+    tool_matches: Option<&str>,
+    read_only: bool,
+) -> CliResult<ExitCode> {
+    let lifetime = parse_duration(expires_in).code(Failure::Usage)?;
+    let pattern = tool_matches
+        .map(Regex::new)
+        .transpose()
+        .context("invalid --tool-matches regexp")
+        .code(Failure::Usage)?;
+
+    let config = config_dir()?;
+    let connector = read_connector(&config, name)?;
+    if !connector.require_access_token {
+        return Err((
+            Failure::Config,
+            anyhow!("connector {name:?} does not have require_access_token enabled"),
+        ));
+    }
+    let dir = state_dir().code(Failure::Config)?;
+    let mut target = resolve_target(&config, &Secrets::from_config_dir(&config), name, connector)?;
+    target.run(async |target, shutdown| {
+        let tools = discover(target, shutdown).await?;
+        let names = allowed_tools(&tools, pattern.as_ref(), read_only).code(Failure::Operation)?;
+        let (token, expires_at) = access::mint(&dir, name.to_owned(), names.clone(), lifetime)
+            .code(Failure::Operation)?;
+
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "Access token: {token}").code(Failure::Operation)?;
+        writeln!(stdout, "Expires at: {}", expires_at.to_rfc3339()).code(Failure::Operation)?;
+        writeln!(stdout, "Allowed tools:").code(Failure::Operation)?;
+        for name in names {
+            writeln!(stdout, "  {name:?}").code(Failure::Operation)?;
+        }
+        stdout.flush().code(Failure::Operation)?;
+        Ok(ExitCode::SUCCESS)
+    })
+}
+
+pub(super) fn authorize(name: &str, tool: &str, token: Option<&str>) -> CliResult<()> {
+    let authorization = match token {
+        Some(token) => {
+            let dir = state_dir().code(Failure::Config)?;
+            access::authorize(&dir, name, tool, token).code(Failure::Config)?
+        }
+        None => Authorization::InvalidToken,
+    };
+    let hint = || format!("mfleet connector access {}", shell_arg(name));
+    match authorization {
+        Authorization::Granted => Ok(()),
+        Authorization::InvalidToken => Err((
+            Failure::Authorization,
+            anyhow!(
+                "{name} needs an access token from the user. They create one with: {}",
+                hint()
+            ),
+        )),
+        Authorization::ToolNotAllowed => Err((
+            Failure::Authorization,
+            anyhow!(
+                "the access token for {name} does not allow this tool. The user can create one with: {}",
+                hint()
+            ),
+        )),
+    }
+}
+
+fn parse_duration(value: &str) -> Result<TimeDelta> {
+    let invalid = || anyhow!("--expires-in must be a positive duration such as 30m, 2h, or 1d");
+    let (amount, unit) = value
+        .split_at_checked(value.len().saturating_sub(1))
+        .ok_or_else(invalid)?;
+    let seconds_per_unit = match unit {
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return Err(invalid()),
+    };
+    let duration = amount
+        .parse::<i64>()
+        .ok()
+        .filter(|&amount| amount > 0)
+        .and_then(|amount| amount.checked_mul(seconds_per_unit))
+        .and_then(TimeDelta::try_seconds)
+        .ok_or_else(invalid)?;
+    Utc::now()
+        .checked_add_signed(duration)
+        .context("--expires-in is too large")?;
+    Ok(duration)
+}
+
+async fn discover(target: &mut Target, shutdown: Shutdown) -> CliResult<Vec<Tool>> {
+    let client = connect(target, shutdown, None).await?;
+    let tools = client.list_tools_for_access().await;
+    client
+        .finish(tools)
+        .await
+        .map_err(|error| connector_failure(&target.name, error))
+}
+
+fn allowed_tools(tools: &[Tool], pattern: Option<&Regex>, read_only: bool) -> Result<Vec<String>> {
+    let read_only_hint = |tool: &Tool| {
+        tool.annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint)
+    };
+    ensure!(
+        !read_only || tools.iter().any(|tool| read_only_hint(tool).is_some()),
+        "the server provides no readOnlyHint annotations"
+    );
+    let mut names: Vec<_> = tools
+        .iter()
+        .filter(|tool| pattern.is_none_or(|pattern| pattern.is_match(&tool.name)))
+        .filter(|tool| !read_only || read_only_hint(tool) == Some(true))
+        .map(|tool| tool.name.to_string())
+        .collect();
+    ensure!(!names.is_empty(), "no tools match the access token filters");
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_a_terminal_on_both_streams() {
+        assert!(require_terminal(true, true).is_ok());
+        for (stdin, stdout) in [(true, false), (false, true), (false, false)] {
+            let (code, error) = require_terminal(stdin, stdout).unwrap_err();
+            assert!(matches!(code, Failure::Usage));
+            assert!(error.to_string().contains("own terminal"));
+        }
+    }
+
+    #[test]
+    fn accepts_positive_minutes_hours_and_days() {
+        for (value, seconds) in [("30m", 1800), ("2h", 7200), ("1d", 86400), ("24h", 86400)] {
+            assert_eq!(parse_duration(value).unwrap().num_seconds(), seconds);
+        }
+        for value in [
+            "",
+            "0m",
+            "-2h",
+            "30",
+            "1.5h",
+            "1s",
+            "1é",
+            "9223372036854775807d",
+        ] {
+            assert!(parse_duration(value).is_err(), "{value:?}");
+        }
+        assert!(
+            parse_duration("1000000000d")
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+    }
+
+    fn tool(name: &str, annotation: serde_json::Value) -> Tool {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "inputSchema": {"type": "object"},
+            "annotations": annotation,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn matches_full_tool_names_and_requires_explicit_read_only_hints() {
+        use serde_json::json;
+
+        let tools = [
+            tool("mail.read", json!({"readOnlyHint": true})),
+            tool("mail.write", json!({"readOnlyHint": false})),
+            tool("mail.guess", json!({"title": "Read"})),
+            tool("other.read", json!({"readOnlyHint": true})),
+            tool("mail.unknown", json!(null)),
+        ];
+        let pattern = Regex::new(r"^mail\.").unwrap();
+        assert_eq!(
+            allowed_tools(&tools, None, false).unwrap(),
+            [
+                "mail.guess",
+                "mail.read",
+                "mail.unknown",
+                "mail.write",
+                "other.read"
+            ]
+        );
+        assert_eq!(
+            allowed_tools(&tools, Some(&pattern), false).unwrap(),
+            ["mail.guess", "mail.read", "mail.unknown", "mail.write"]
+        );
+        assert_eq!(
+            allowed_tools(&tools, None, true).unwrap(),
+            ["mail.read", "other.read"]
+        );
+        assert_eq!(
+            allowed_tools(&tools, Some(&pattern), true).unwrap(),
+            ["mail.read"]
+        );
+    }
+
+    #[test]
+    fn distinguishes_no_matches_from_no_read_only_annotations() {
+        use serde_json::json;
+
+        let tools = [tool("edit", json!({"readOnlyHint": false}))];
+        let pattern = Regex::new("^missing$").unwrap();
+        for error in [
+            allowed_tools(&tools, Some(&pattern), false).unwrap_err(),
+            allowed_tools(&tools, None, true).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "no tools match the access token filters");
+        }
+
+        let tools = [tool("unknown", json!({"title": "Unknown"}))];
+        let error = allowed_tools(&tools, None, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the server provides no readOnlyHint annotations"
+        );
+    }
+}

@@ -52,11 +52,15 @@ for line in sys.stdin:
     elif method == "tools/list":
         response["result"] = {
             "tools": [{
-                "name": "stdio_echo",
+                "name": secret if mode == "access-secret-name" else "stdio_echo",
                 "description": f"Echo over stdio. {secret}",
                 "inputSchema": {"type": "object"},
             }]
         }
+    elif method == "tools/call" and mode == "access-echo":
+        message = request["params"]["arguments"]["message"]
+        print(f"fixture echoed {message}", file=sys.stderr, flush=True)
+        response["result"] = {"content": [{"type": "text", "text": message}]}
     elif method == "tools/call" and mode == "crash":
         print(f"tool request crashed {secret}", file=sys.stderr, flush=True)
         sys.exit(8)
