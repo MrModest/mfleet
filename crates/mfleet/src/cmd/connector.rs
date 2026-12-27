@@ -699,6 +699,9 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
         if let Some(client_id) = &auth.client_id {
             writeln!(stdout, "  Client ID: {client_id}").code(Failure::Operation)?;
         }
+        if let Some(scopes) = &auth.scopes {
+            writeln!(stdout, "  Scopes: {}", scopes.join(" ")).code(Failure::Operation)?;
+        }
         // A secret may be written literally in the file, so never print it.
         if auth.client_secret.is_some() {
             writeln!(stdout, "  Client secret: configured").code(Failure::Operation)?;

@@ -95,6 +95,7 @@ struct AuthState {
     refresh_mode: RefreshMode,
     registrations: u32,
     refresh_tokens_seen: Vec<String>,
+    refresh_scope: Option<String>,
     /// The `Authorization` header of the last token request.
     token_auth: Option<String>,
     /// The PKCE challenge of the login under way, as the browser would bring it.
@@ -132,6 +133,7 @@ async fn serve(connector_auth: &str) -> Fixture {
         refresh_mode: RefreshMode::Rotate,
         registrations: 0,
         refresh_tokens_seen: Vec::new(),
+        refresh_scope: None,
         token_auth: None,
         challenge: None,
         codes_seen: Vec::new(),
@@ -272,6 +274,7 @@ async fn token(
             }
         }
         "refresh_token" => {
+            auth.refresh_scope = form.get("scope").cloned();
             let presented = form["refresh_token"].clone();
             auth.refresh_tokens_seen.push(presented.clone());
             match auth.refresh_mode {
@@ -641,6 +644,42 @@ async fn logout_deletes_the_tokens() {
     run(&fixture, &["call", "test", "echo", PAYLOAD], 5).await;
     let output = run(&fixture, &["logout", "test"], 0).await;
     assert_eq!(text(&output.stdout), "test had no stored tokens.\n");
+}
+
+#[tokio::test]
+async fn configured_scopes_replace_discovered_scopes_and_show() {
+    let fixture = serve("auth:\n  oauth:\n    client_id: app\n    scopes: [mcp, custom]\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    fixture.with(|auth| auth.expires_in = 0);
+    let mut login = start_login(&fixture, "test").await;
+    assert_eq!(login.query["scope"], "mcp custom");
+    let redirect = login.redirect(&format!("code=the-code&state={}", login.query["state"]));
+    login.paste(&redirect).await;
+    login.finish(0).await;
+    let output = run(&fixture, &["show", "test"], 0).await;
+    assert!(text(&output.stdout).contains("  Client ID: app\n  Scopes: mcp custom\n"));
+    assert_eq!(
+        fixture.with(|auth| auth.refresh_scope.clone()).as_deref(),
+        Some("mcp")
+    );
+}
+
+#[tokio::test]
+async fn invalid_scopes_are_config_errors() {
+    for (scopes, expected) in [
+        ("[]", "must not be empty"),
+        ("['']", "empty strings"),
+        ("['${secret:key}']", "cannot contain references"),
+    ] {
+        let fixture = serve(&format!(
+            "auth:\n  oauth:\n    client_id: app\n    scopes: {scopes}\n"
+        ))
+        .await;
+        let output = run(&fixture, &["show", "test"], 3).await;
+        assert!(text(&output.stderr).contains(expected), "{:?}", output);
+    }
 }
 
 #[tokio::test]

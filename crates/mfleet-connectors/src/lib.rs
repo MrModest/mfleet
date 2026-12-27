@@ -69,6 +69,7 @@ pub struct StdioConnector {
 pub struct OAuth {
     pub client_id: Option<String>,
     pub client_secret: Option<Template>,
+    pub scopes: Option<Box<Vec<String>>>,
 }
 
 /// A pre-registered OAuth client with its secret resolved.
@@ -327,6 +328,7 @@ struct OAuthTable {
 struct OAuthFile {
     client_id: String,
     client_secret: Option<String>,
+    scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -645,6 +647,7 @@ fn parse_http(
         Some(AuthFile::Kind(AuthKind::Oauth)) => Some(OAuth {
             client_id: None,
             client_secret: None,
+            scopes: None,
         }),
         Some(AuthFile::Client(OAuthTable { oauth })) => Some(OAuth {
             client_id: Some(oauth.client_id),
@@ -652,6 +655,23 @@ fn parse_http(
                 .client_secret
                 .map(|value| Template::parse(&value).context("invalid client_secret"))
                 .transpose()?,
+            scopes: oauth
+                .scopes
+                .map(|scopes| {
+                    ensure!(!scopes.is_empty(), "oauth scopes must not be empty");
+                    scopes
+                        .into_iter()
+                        .map(|scope| {
+                            ensure!(
+                                !scope.is_empty(),
+                                "oauth scopes must not contain empty strings"
+                            );
+                            process_literal(scope, "oauth scopes", false)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .map(Box::new),
         }),
     };
     if auth.is_some() {
@@ -1109,6 +1129,34 @@ mod tests {
         let auth = http(&connector).auth.as_ref().unwrap();
         assert!(auth.client_secret.is_none());
         assert!(http(&parse(FILE.into(), VALID).unwrap()).auth.is_none());
+    }
+
+    #[test]
+    fn parses_and_validates_oauth_scopes() {
+        let prefix = format!("{VALID}auth:\n  oauth:\n    client_id: app\n");
+        let connector =
+            parse(FILE.into(), &format!("{prefix}    scopes: [read, write]\n")).unwrap();
+        assert_eq!(
+            http(&connector)
+                .auth
+                .as_ref()
+                .unwrap()
+                .scopes
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(["read".to_owned(), "write".to_owned()].as_slice())
+        );
+        let connector = parse(FILE.into(), &prefix).unwrap();
+        assert!(http(&connector).auth.as_ref().unwrap().scopes.is_none());
+        for (scopes, expected) in [
+            ("[]", "must not be empty"),
+            ("['']", "empty strings"),
+            ("['${secret:key}']", "cannot contain references"),
+            ("[\"a\\0b\"]", "NUL byte"),
+        ] {
+            let error = parse(FILE.into(), &format!("{prefix}    scopes: {scopes}\n")).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]
