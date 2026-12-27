@@ -124,13 +124,36 @@ pub enum MetadataField {
 pub fn run(command: Command) -> CliResult<ExitCode> {
     match command {
         Command::List => {
-            let names = mfleet_connectors::list(&config_dir()?).code(Failure::Config)?;
-            let mut stdout = io::stdout().lock();
+            let config = config_dir()?;
+            let names =
+                mfleet_connectors::list_names(&config.join("connectors")).code(Failure::Config)?;
+            let mut valid = Vec::new();
+            let mut problems = Vec::new();
             for name in names {
+                match read_connector(&config, &name) {
+                    Ok(_) => valid.push(name),
+                    Err((_, error)) => problems.push((name, format!("{error:#}"))),
+                }
+            }
+            let mut stdout = io::stdout().lock();
+            for name in &valid {
                 writeln!(stdout, "{name}").code(Failure::Operation)?;
             }
+            if !problems.is_empty() {
+                if !valid.is_empty() {
+                    writeln!(stdout).code(Failure::Operation)?;
+                }
+                writeln!(stdout, "Connector problems").code(Failure::Operation)?;
+                writeln!(stdout, "These connectors could not be listed.")
+                    .code(Failure::Operation)?;
+                for (name, error) in &problems {
+                    writeln!(stdout, "  {name}: {error}").code(Failure::Operation)?;
+                    writeln!(stdout, "    Check: mfleet connector show {name}")
+                        .code(Failure::Operation)?;
+                }
+            }
             stdout.flush().code(Failure::Operation)?;
-            Ok(ExitCode::SUCCESS)
+            Ok(list_exit_code(valid.len(), problems.len()))
         }
         Command::Search {
             query,
@@ -321,6 +344,14 @@ fn load(name: &str) -> CliResult<Target> {
     // Decrypts the secrets file only if the connector references a secret.
     let secrets = Secrets::from_config_dir(&config_dir);
     resolve_target(&config_dir, &secrets, name, connector)
+}
+
+fn list_exit_code(valid: usize, problems: usize) -> ExitCode {
+    if valid == 0 && problems > 0 {
+        ExitCode::from(Failure::Config as u8)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
@@ -1008,6 +1039,14 @@ fn open_browser(url: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_exit_depends_on_valid_connectors_and_problems() {
+        assert_eq!(super::list_exit_code(0, 0), std::process::ExitCode::SUCCESS);
+        assert_eq!(super::list_exit_code(1, 0), std::process::ExitCode::SUCCESS);
+        assert_eq!(super::list_exit_code(1, 1), std::process::ExitCode::SUCCESS);
+        assert_eq!(super::list_exit_code(0, 1), std::process::ExitCode::from(3));
+    }
+
     use super::*;
 
     #[test]
