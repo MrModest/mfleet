@@ -1,8 +1,9 @@
+mod access;
 mod search;
 
 use std::{
     future::Future,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{self, ExitCode, Stdio},
     time::{Duration, SystemTime},
@@ -59,6 +60,26 @@ pub enum Command {
     Login { name: String },
     /// Delete a connector's stored OAuth tokens.
     Logout { name: String },
+    /// Create a time-limited access token in your terminal.
+    Access {
+        name: String,
+        /// Grant lifetime, for example 30m, 2h, or 1d.
+        #[arg(long, default_value = "24h")]
+        expires_in: String,
+        /// Match anywhere in a tool name unless anchored with ^ or $.
+        ///
+        /// For example, get_ also matches forget_all_mail. Use ^get_ to match names starting with get_.
+        #[arg(long, value_name = "REGEXP")]
+        tool_matches: Option<String>,
+        /// Exclude tools that match anywhere in the name unless anchored with ^ or $.
+        ///
+        /// For example, delete excludes undelete too. Use ^delete to exclude names starting with delete.
+        #[arg(long, value_name = "REGEXP")]
+        tool_not_matches: Option<String>,
+        /// Allow only tools whose server sets readOnlyHint to true.
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Call a connector tool.
     #[command(
         disable_help_flag = true,
@@ -72,6 +93,9 @@ pub enum Command {
         /// A JSON object, or - to read the object from stdin.
         #[arg(required_unless_present = "help")]
         payload: Option<String>,
+        /// Access token for a connector that requires one.
+        #[arg(long, value_name = "TOKEN")]
+        access_token: Option<String>,
         /// Print the MCP result as JSON.
         #[arg(long)]
         json: bool,
@@ -79,6 +103,15 @@ pub enum Command {
         #[arg(short, long)]
         help: bool,
     },
+}
+
+impl Command {
+    pub fn access_token(&self) -> Option<&str> {
+        match self {
+            Self::Call { access_token, .. } => access_token.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -136,13 +169,33 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             .code(Failure::Operation)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Access {
+            name,
+            expires_in,
+            tool_matches,
+            tool_not_matches,
+            read_only,
+        } => {
+            access::require_terminal(io::stdin().is_terminal(), io::stdout().is_terminal())?;
+            access::run(
+                &name,
+                &expires_in,
+                tool_matches.as_deref(),
+                tool_not_matches.as_deref(),
+                read_only,
+            )
+        }
         Command::Call {
             name: Some(name),
             tool: Some(tool),
             help: true,
+            access_token,
             ..
         } => {
             let mut target = load(&name)?;
+            if let Some(token) = access_token {
+                target.endpoint.redact_secret(token);
+            }
             target.run(async |target, shutdown| help_for_tool(target, &tool, shutdown).await)
         }
         Command::Call { help: true, .. } => {
@@ -159,11 +212,31 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             name: Some(name),
             tool: Some(tool),
             payload: Some(payload),
+            access_token,
             json,
             help: false,
         } => {
+            let loaded = config_dir().and_then(|config| {
+                read_connector(&config, &name).map(|connector| (config, connector))
+            });
+            // Protected calls must authorize before reading a payload from stdin.
+            // For existing calls, report payload errors before config errors.
+            if let Ok((_, connector)) = &loaded
+                && connector.require_access_token
+            {
+                access::authorize(&name, &tool, access_token.as_deref())?;
+            }
             let args = parse_payload(payload).code(Failure::Usage)?;
-            let mut target = load(&name)?;
+            let (config, connector) = loaded?;
+            let mut target = resolve_target(
+                &config,
+                &Secrets::from_config_dir(&config),
+                &name,
+                connector,
+            )?;
+            if let Some(token) = access_token {
+                target.endpoint.redact_secret(token);
+            }
             target.run(async |target, shutdown| call(target, tool, args, json, shutdown).await)
         }
         Command::Call { .. } => Err((
@@ -187,6 +260,7 @@ struct Target {
     name: String,
     path: PathBuf,
     metadata: ConnectorMetadata,
+    require_access_token: bool,
     endpoint: Endpoint,
     /// Set when the connector uses OAuth.
     tokens: Option<TokenStore>,
@@ -231,7 +305,7 @@ fn state_dir() -> Result<PathBuf> {
 fn connector_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Error) {
     if error.downcast_ref::<LoginRequired>().is_some() {
         (
-            Failure::Login,
+            Failure::Authorization,
             anyhow!("connector {name:?} needs authorization\n  run: mfleet connector login {name}"),
         )
     } else if error.downcast_ref::<StdioConfigError>().is_some() {
@@ -281,6 +355,7 @@ fn resolve_target(
 ) -> CliResult<Target> {
     let path = connector.path.clone();
     let metadata = std::mem::take(&mut connector.metadata);
+    let require_access_token = connector.require_access_token;
     let endpoint = connector
         .resolve(|key| secrets.get(key))
         .code(Failure::Config)?;
@@ -295,6 +370,7 @@ fn resolve_target(
         name: name.to_owned(),
         path,
         metadata,
+        require_access_token,
         endpoint,
         tokens,
         cache,
@@ -527,6 +603,9 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", target.path.display()).code(Failure::Operation)?;
     writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
+    if target.require_access_token {
+        writeln!(stdout, "Tool calls require an access token.").code(Failure::Operation)?;
+    }
     let fields = match (&target.metadata.source, &target.metadata.prerequisites) {
         (Some(_), Some(_)) => "source, prerequisites",
         (Some(_), None) => "source",
@@ -744,7 +823,7 @@ async fn login(target: &Target) -> CliResult<ExitCode> {
     let mut pasted = stdin_lines();
     let retry = |error: anyhow::Error| {
         (
-            Failure::Login,
+            Failure::Authorization,
             anyhow!("{error:#}\n  run: mfleet connector login {}", target.name),
         )
     };

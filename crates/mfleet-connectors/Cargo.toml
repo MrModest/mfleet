@@ -7,13 +7,16 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
 http.workspace = true
 mfleet-secrets.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = ["auth", "client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 serde.workspace = true
-serde-saphyr.workspace = true
+serde-saphyr = { workspace = true, features = ["serialize"] }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

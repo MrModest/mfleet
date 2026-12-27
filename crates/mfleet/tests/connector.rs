@@ -19,12 +19,14 @@ use axum::{
     middleware::{self, Next},
     response::IntoResponse,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
         DiscoverRequestMethod, DiscoverResult, ListToolsResult, PaginatedRequestParams,
         ProtocolVersion, Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -32,6 +34,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::{
     io::AsyncWriteExt,
@@ -59,16 +62,19 @@ fn write_connector(config: &Path, name: &str, yaml: &str) {
 
 fn connector_command(config: &TempDir, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mfleet"));
+    configure_command(&mut command, config);
+    command.arg("connector").args(args);
+    command
+}
+
+fn configure_command(command: &mut Command, config: &TempDir) {
     command
         .env("MFLEET_CONFIG_DIR", config.path())
         .env("MFLEET_CACHE_DIR", config.path().join("cache"))
         .env("MFLEET_STATE_DIR", config.path().join("state"))
         .env("NO_PROXY", "127.0.0.1")
         .env("SOPS_AGE_KEY_FILE", config.path().join("age.key"))
-        .env_remove("SOPS_AGE_KEY")
-        .arg("connector")
-        .args(args);
-    command
+        .env_remove("SOPS_AGE_KEY");
 }
 
 async fn run(config: &TempDir, args: &[&str], input: Option<&str>, code: i32) -> Output {
@@ -120,11 +126,14 @@ impl ServerHandler for TestServer {
                 "echo",
                 "Echo a message.\nThe full description has a second line.",
                 schema.clone(),
-            ),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true)),
             // A server may quote a credential back; mfleet must redact it.
             Tool::new("leak", format!("Knows {}", self.0), schema.clone()),
-            Tool::new("brief", BRIEF, schema.clone()),
-            Tool::new("essay", ESSAY, schema),
+            Tool::new("brief", BRIEF, schema.clone())
+                .with_annotations(ToolAnnotations::new().read_only(false)),
+            Tool::new("essay", ESSAY, schema)
+                .with_annotations(ToolAnnotations::new().read_only(true)),
         ]))
     }
 
@@ -1972,4 +1981,448 @@ async fn stdio_sighup_reaps_the_server_and_stops_its_child() {
 #[tokio::test]
 async fn stdio_second_ctrl_c_skips_the_grace_period_and_reaps_the_server() {
     assert_stdio_processes_exit(&["search", "echo"], &["-INT", "-INT"], 130).await;
+}
+
+const ACCESS_REQUIRED: &str = "require_access_token: true\n";
+const WAIT_FOR_ACCESS_TOKEN: &str = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token.";
+
+fn access_file(config: &TempDir) -> std::path::PathBuf {
+    config.path().join("state/access-tokens.yml")
+}
+
+async fn access_in_terminal(config: &TempDir, streams: &str, args: &[&str], code: i32) -> Output {
+    let mut command = Command::new("python3");
+    configure_command(&mut command, config);
+    let output = command
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/with_terminal.py"
+        ))
+        .arg(streams)
+        .arg(env!("CARGO_BIN_EXE_mfleet"))
+        .args(["connector", "access"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    // Successful stdout contains the minted credential.
+    assert_eq!(output.status.code(), Some(code));
+    output
+}
+
+fn minted_access_token(output: &Output, allowed: &str) -> (String, chrono::DateTime<chrono::Utc>) {
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let (header, listed) = stdout
+        .split_once("Allowed tools:\n")
+        .expect("missing tool list");
+    assert_eq!(listed, allowed);
+    let (token, expiry) = header.split_once("\nExpires at: ").expect("missing expiry");
+    let token = token.strip_prefix("Access token: ").expect("missing token");
+    assert!(token.starts_with("mfa_"));
+    (
+        token.to_owned(),
+        expiry.trim().parse().expect("invalid expiry"),
+    )
+}
+
+async fn call_with_token(
+    config: &TempDir,
+    connector: &str,
+    tool: &str,
+    token: Option<&str>,
+    payload: &str,
+    options: &[&str],
+    code: i32,
+) -> Output {
+    let mut command = connector_command(config, &["call", connector, tool, payload]);
+    if let Some(token) = token {
+        command.arg("--access-token").arg(token);
+    }
+    let output = command.args(options).output().await.unwrap();
+    assert_eq!(output.status.code(), Some(code));
+    if let Some(token) = token {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
+    }
+    output
+}
+
+#[tokio::test]
+async fn access_refuses_redirected_streams_before_reading_configuration() {
+    let config = tempfile::tempdir().unwrap();
+    let expected = format!(
+        "error: `mfleet connector access` is meant for the user to run in their own terminal. {WAIT_FOR_ACCESS_TOKEN}\n"
+    );
+    let output = run(&config, &["access", "test"], None, 2).await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, expected.as_bytes());
+    assert!(!config.path().join("state").exists());
+
+    if !python3_available() {
+        return;
+    }
+    for streams in ["i", "o"] {
+        let output = access_in_terminal(&config, streams, &["test"], 2).await;
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, expected.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn access_help_explains_regexp_anchors() {
+    let config = tempfile::tempdir().unwrap();
+    let output = run(&config, &["access", "--help"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Match anywhere in a tool name unless anchored with ^ or $"));
+    assert!(stdout.contains("get_ also matches forget_all_mail"));
+    assert!(stdout.contains("--tool-not-matches <REGEXP>"));
+    assert!(
+        stdout
+            .contains("Exclude tools that match anywhere in the name unless anchored with ^ or $")
+    );
+}
+
+#[tokio::test]
+async fn access_combines_exclusion_with_the_other_filters() {
+    if !python3_available() {
+        return;
+    }
+    let config = serve().await;
+    add_to_connector(&config, ACCESS_REQUIRED);
+
+    let invalid = access_in_terminal(&config, "io", &["test", "--tool-not-matches", "["], 2).await;
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid --tool-not-matches regexp"));
+    assert!(!access_file(&config).exists());
+
+    let empty = access_in_terminal(&config, "io", &["test", "--tool-not-matches", ".*"], 1).await;
+    assert!(empty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no tools match"));
+    assert!(!access_file(&config).exists());
+
+    let exclusion =
+        access_in_terminal(&config, "io", &["test", "--tool-not-matches", "say"], 0).await;
+    assert!(exclusion.stderr.is_empty());
+    minted_access_token(&exclusion, "  \"brief\"\n  \"echo\"\n  \"leak\"\n");
+
+    let include_and_exclude = access_in_terminal(
+        &config,
+        "io",
+        &[
+            "test",
+            "--tool-matches",
+            "^(echo|essay)$",
+            "--tool-not-matches",
+            "cho",
+        ],
+        0,
+    )
+    .await;
+    assert!(include_and_exclude.stderr.is_empty());
+    let (token, _) = minted_access_token(&include_and_exclude, "  \"essay\"\n");
+    call_with_token(&config, "test", "echo", Some(&token), PAYLOAD, &[], 5).await;
+
+    let all_filters = access_in_terminal(
+        &config,
+        "io",
+        &[
+            "test",
+            "--tool-matches",
+            "^(echo|brief|essay|leak)$",
+            "--tool-not-matches",
+            "^(brief|essay)$",
+            "--read-only",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        all_filters.stderr,
+        b"warning: --read-only skipped \"leak\" because readOnlyHint is missing or false\n"
+    );
+    let (token, _) = minted_access_token(&all_filters, "  \"echo\"\n");
+    call_with_token(&config, "test", "echo", Some(&token), PAYLOAD, &[], 0).await;
+}
+
+#[tokio::test]
+async fn access_denials_do_not_contact_the_server() {
+    let contacted = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&contacted);
+    let app = fixture_app().layer(middleware::from_fn(move |request: Request, next: Next| {
+        let observed = Arc::clone(&observed);
+        async move {
+            observed.store(true, Ordering::SeqCst);
+            next.run(request).await
+        }
+    }));
+    let config = serve_app(app).await;
+    add_to_connector(&config, ACCESS_REQUIRED);
+
+    let expired = "fixture-expired-grant";
+    let different = "fixture-other-connector";
+    let wrong_tool = "fixture-different-tool";
+    let digest = |token: &str| URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
+    let past = "2001-01-02T00:00:00Z";
+    let future = (chrono::Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339();
+    let grants = json!({
+        (digest(expired)): {
+            "connector": "test", "tools": ["echo"],
+            "created_at": "2001-01-01T00:00:00Z", "expires_at": past,
+        },
+        (digest(different)): {
+            "connector": "another", "tools": ["echo"],
+            "created_at": past, "expires_at": future,
+        },
+        (digest(wrong_tool)): {
+            "connector": "test", "tools": ["private-tool"],
+            "created_at": past, "expires_at": future,
+        },
+    });
+    let store = access_file(&config);
+    fs::create_dir(store.parent().unwrap()).unwrap();
+    fs::write(&store, grants.to_string()).unwrap();
+
+    for token in [
+        None,
+        Some(expired),
+        Some(different),
+        Some("fixture-unknown"),
+        Some(wrong_tool),
+    ] {
+        let output = call_with_token(&config, "test", "echo", token, PAYLOAD, &[], 5).await;
+        assert!(!contacted.load(Ordering::SeqCst));
+        assert!(output.stdout.is_empty());
+        let reason = if token == Some(wrong_tool) {
+            "The access token for test does not allow this tool."
+        } else {
+            "test needs an access token from the user."
+        };
+        let expected = format!(
+            "error: {reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with `mfleet connector access test`.\n"
+        );
+        assert_eq!(output.stderr, expected.as_bytes());
+    }
+    let stored = fs::read_to_string(store).unwrap();
+    assert!(!stored.contains(&digest(expired)));
+    assert!(stored.contains(&digest(wrong_tool)));
+}
+
+#[tokio::test]
+async fn access_mints_a_frozen_grant_and_redacts_a_call_reply() {
+    if !python3_available() {
+        return;
+    }
+    let config = serve().await;
+    let output = access_in_terminal(&config, "io", &["test"], 3).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("require_access_token"));
+    add_to_connector(&config, ACCESS_REQUIRED);
+
+    for args in [["--expires-in", "0m"], ["--tool-matches", "["]] {
+        let output = access_in_terminal(&config, "io", &["test", args[0], args[1]], 2).await;
+        assert!(String::from_utf8_lossy(&output.stderr).contains(args[0]));
+    }
+    let output = access_in_terminal(&config, "io", &["test", "--tool-matches", "^none$"], 1).await;
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no tools match"));
+    let store = access_file(&config);
+    assert!(!store.exists());
+
+    let output = access_in_terminal(
+        &config,
+        "io",
+        &["test", "--tool-matches", "^leak$", "--read-only"],
+        1,
+    )
+    .await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"warning: --read-only skipped \"leak\" because readOnlyHint is missing or false\nerror: no tools match the access token filters\n"
+    );
+    assert!(!store.exists());
+
+    let start = chrono::Utc::now();
+    let output = access_in_terminal(
+        &config,
+        "io",
+        &[
+            "test",
+            "--tool-matches",
+            "^(echo|brief|leak)$",
+            "--read-only",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        output.stderr,
+        b"warning: --read-only skipped \"brief\" because readOnlyHint is missing or false\nwarning: --read-only skipped \"leak\" because readOnlyHint is missing or false\n"
+    );
+    let (token, expiry) = minted_access_token(&output, "  \"echo\"\n");
+    let lifetime = chrono::TimeDelta::hours(24);
+    assert!((start + lifetime..=chrono::Utc::now() + lifetime).contains(&expiry));
+    let yaml = fs::read_to_string(&store).unwrap();
+    assert!(!yaml.contains(&token));
+    assert!(yaml.contains(&URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))));
+
+    // The fixture can call this name, but it never listed it when the token was minted.
+    call_with_token(&config, "test", "two_blocks", Some(&token), "{}", &[], 5).await;
+    let payload = json!({"message": format!("echo {token}")}).to_string();
+    let output = call_with_token(
+        &config,
+        "test",
+        "echo",
+        Some(&token),
+        &payload,
+        &["--json"],
+        0,
+    )
+    .await;
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value["content"][0]["text"].as_str() == Some("echo [redacted]"));
+    assert!(value["structuredContent"]["message"].as_str() == Some("echo [redacted]"));
+}
+
+#[tokio::test]
+async fn gated_connectors_can_be_inspected_without_a_grant() {
+    let config = serve().await;
+    add_to_connector(&config, ACCESS_REQUIRED);
+    add_to_connector(&config, "metadata:\n  source: fixture\n");
+    let output = run(&config, &["show", "test"], None, 0).await;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Tool calls require an access token.")
+    );
+    let output = run(&config, &["show", "test", "--metadata=source"], None, 0).await;
+    assert_eq!(output.stdout, b"fixture\n");
+    let output = run(&config, &["call", "test", "echo", "--help"], None, 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Echo a message."));
+    let output = run(&config, &["search", "echo", "--json"], None, 0).await;
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"][0]["tool"], "echo");
+    assert_eq!(report["problems"], json!([]));
+    let output = run(&config, &["list"], None, 0).await;
+    assert_eq!(output.stdout, b"test\n");
+    assert!(!access_file(&config).exists());
+}
+
+#[tokio::test]
+async fn explicit_false_keeps_access_grants_optional() {
+    let config = serve().await;
+    add_to_connector(&config, "require_access_token: false\n");
+    let output = run(&config, &["show", "test"], None, 0).await;
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("require an access token"));
+    let output = call_with_token(
+        &config,
+        "test",
+        "echo",
+        Some("fixture-unused"),
+        PAYLOAD,
+        &[],
+        0,
+    )
+    .await;
+    assert_eq!(output.stdout, format!("{MESSAGE}\n").as_bytes());
+    assert!(!access_file(&config).exists());
+}
+
+#[tokio::test]
+async fn stdio_grants_redact_output_and_logs() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    stdio_connector(&config, "local", "access-echo", ACCESS_REQUIRED);
+
+    let output = call_with_token(&config, "local", "stdio_echo", None, "{}", &[], 5).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mfleet connector access local"));
+    let log = stdio_log(&config, "local");
+    assert!(!log.exists());
+
+    let output = access_in_terminal(&config, "io", &["local", "--read-only"], 1).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--read-only skipped \"stdio_echo\""));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("the server provides no readOnlyHint annotations")
+    );
+    assert!(!access_file(&config).exists());
+
+    let start = chrono::Utc::now();
+    let output = access_in_terminal(&config, "io", &["local", "--expires-in", "30m"], 0).await;
+    assert!(output.stderr.is_empty());
+    let (token, expiry) = minted_access_token(&output, "  \"stdio_echo\"\n");
+    let lifetime = chrono::TimeDelta::minutes(30);
+    assert!((start + lifetime..=chrono::Utc::now() + lifetime).contains(&expiry));
+    let payload = json!({"message": token}).to_string();
+    let output = call_with_token(
+        &config,
+        "local",
+        "stdio_echo",
+        Some(&token),
+        &payload,
+        &[],
+        0,
+    )
+    .await;
+    assert_eq!(output.stdout, b"[redacted]\n");
+    assert!(output.stderr.is_empty());
+    let log = fs::read_to_string(log).unwrap();
+    assert!(!log.contains(&token));
+    assert!(log.contains("fixture echoed [redacted]"));
+}
+
+#[tokio::test]
+async fn malformed_calls_do_not_echo_the_supplied_access_token() {
+    let config = tempfile::tempdir().unwrap();
+    let token = "fixture-secret-in-extra-argument";
+    let combined = format!("--access-token={token}");
+    for flags in [&["--access-token", token][..], &[&combined]] {
+        let output = connector_command(&config, &["call", "test", "echo", "{}"])
+            .args(flags)
+            .arg(token)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("unexpected argument"));
+        assert!(stderr.contains("[redacted]"));
+        assert!(!stderr.contains(token));
+    }
+
+    let output = call_with_token(&config, token, "echo", Some(token), "{}", &[], 3).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("connector \"[redacted]\" not found"));
+}
+
+#[tokio::test]
+async fn access_never_saves_a_redacted_tool_name_as_a_grant() {
+    if !python3_available() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let tool_secret = "fixture-secret-tool-name";
+    if !write_secrets(&config, &format!("test:\n  token: {tool_secret}\n")) {
+        return;
+    }
+    stdio_connector(
+        &config,
+        "local",
+        "access-secret-name",
+        &format!("{ACCESS_REQUIRED}{SECRET_ENV}"),
+    );
+    let output = access_in_terminal(&config, "io", &["local"], 4).await;
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("a tool name contains a credential"));
+    assert!(!stderr.contains(tool_secret));
+    assert!(!access_file(&config).exists());
+}
+
+#[tokio::test]
+async fn tool_help_redacts_a_supplied_token_without_checking_its_grant() {
+    let token = "fixture-token-in-tool-description";
+    let config = serve_app(fixture_app_echoing(token.into())).await;
+    add_to_connector(&config, ACCESS_REQUIRED);
+    let output = call_with_token(&config, "test", "leak", Some(token), "{}", &["--help"], 0).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Knows [redacted]"));
+    assert!(!access_file(&config).exists());
 }

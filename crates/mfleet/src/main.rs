@@ -1,6 +1,10 @@
 mod cmd;
 
-use std::{io, process::ExitCode};
+use std::{
+    env,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use clap::{Parser, Subcommand};
 
@@ -21,7 +25,14 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let Command::Connector { command } = Cli::parse().command;
+    let Command::Connector { command } = match Cli::try_parse() {
+        Ok(cli) => cli.command,
+        Err(error) => return print_parse_error(error),
+    };
+    let access_token = command
+        .access_token()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
     match cmd::connector::run(command) {
         Ok(code) => code,
         Err((cmd::Failure::Operation, error))
@@ -32,8 +43,36 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err((code, error)) => {
-            eprintln!("error: {error:#}");
+            let mut message = format!("{error:#}");
+            if let Some(token) = access_token {
+                message = message.replace(&token, "[redacted]");
+            }
+            eprintln!("error: {message}");
             ExitCode::from(code as u8)
         }
     }
+}
+
+fn print_parse_error(error: clap::Error) -> ExitCode {
+    let mut message = error.to_string();
+    // Clap can quote an unexpected argument before a Command exists.
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        let token = if arg == "--access-token" {
+            args.next()
+                .map(|value| value.to_string_lossy().into_owned())
+        } else {
+            arg.strip_prefix("--access-token=").map(str::to_owned)
+        };
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            message = message.replace(&token, "[redacted]");
+        }
+    }
+    if error.use_stderr() {
+        let _ = io::stderr().write_all(message.as_bytes());
+    } else {
+        let _ = io::stdout().write_all(message.as_bytes());
+    }
+    ExitCode::from(error.exit_code() as u8)
 }
