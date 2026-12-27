@@ -14,12 +14,16 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use mfleet_connectors::{cache::ToolSummary, oauth::LoginState};
+use mfleet_connectors::{
+    Endpoint,
+    cache::{ToolCache, ToolSummary},
+    oauth::LoginState,
+};
 use mfleet_secrets::Secrets;
 
 use super::{
-    CliResult, Failure, ResultExt, Shutdown, Target, config_dir, connect, connector_failure,
-    load_target, metadata_command, prerequisites_for, shell_arg,
+    CliResult, Failure, ResultExt, SecretsFix, Shutdown, Target, config_dir, connect,
+    connector_failure, load_target, metadata_command, prerequisites_for, shell_arg,
 };
 
 const PARALLEL_REFRESHES: usize = 8;
@@ -240,10 +244,17 @@ async fn gather(search: &mut Search, refresh: bool, shutdown: &Shutdown) -> CliR
         let target = match target {
             Ok(target) => target,
             Err((kind, error)) => {
+                let (reason, fix) = match error.downcast_ref::<SecretsFix>() {
+                    Some(missing) => (
+                        one_line(&missing.message),
+                        Fix::new("Run", missing.command.clone()),
+                    ),
+                    None => (problem_reason(&error), connector_fix(kind, &name)),
+                };
                 search.problems.push(Problem {
                     kind,
-                    reason: problem_reason(&error),
-                    fix: connector_fix(kind, &name),
+                    reason,
+                    fix,
                     connector: Some(name),
                     tools_searched: false,
                     cached_age_seconds: None,
@@ -319,13 +330,7 @@ async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) ->
     match outcome {
         Ok(tools) => {
             let tools: Vec<_> = tools.iter().map(ToolSummary::from).collect();
-            let result = cache
-                .as_ref()
-                .map_or_else(
-                    || Err(anyhow!("could not resolve the cache directory")),
-                    |cache| cache.write(&tools, SystemTime::now()),
-                )
-                .code(Failure::Operation);
+            let result = store(cache.as_ref(), &target.endpoint, &tools);
             Completed {
                 name: target.name,
                 tools: Some(tools),
@@ -346,6 +351,17 @@ async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) ->
             result: Err((kind, error)),
         },
     }
+}
+
+/// Writes a fetched tool list to the cache. Built-in tool lists are never
+/// cached, so only an MCP connector without a cache directory is a problem.
+fn store(cache: Option<&ToolCache>, endpoint: &Endpoint, tools: &[ToolSummary]) -> CliResult<()> {
+    match cache {
+        Some(cache) => cache.write(tools, SystemTime::now()),
+        None if matches!(endpoint, Endpoint::Builtin(_)) => Ok(()),
+        None => Err(anyhow!("could not resolve the cache directory")),
+    }
+    .code(Failure::Operation)
 }
 
 /// Reads an OAuth connector's login state from the token file, without
@@ -535,6 +551,34 @@ mod tests {
         assert_eq!(shell_arg("github-main"), "github-main");
         assert_eq!(shell_arg("team's tools"), "-- 'team'\\''s tools'");
         assert_eq!(shell_arg("--help"), "-- '--help'");
+    }
+
+    /// Loads `yaml` as a connector file and resolves it without secrets.
+    fn endpoint(dir: &std::path::Path, yaml: &str) -> Endpoint {
+        std::fs::create_dir_all(dir.join("connectors")).unwrap();
+        std::fs::write(dir.join("connectors/c.yml"), yaml).unwrap();
+        mfleet_connectors::load(dir, "c")
+            .unwrap()
+            .unwrap()
+            .resolve(|_| unreachable!())
+            .unwrap()
+    }
+
+    #[test]
+    fn mcp_tool_lists_are_cached_and_builtin_ones_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = endpoint(dir.path(), "type: mcp\nurl: https://example.com/mcp\n");
+        let builtin = endpoint(dir.path(), "type: builtin\nbuiltin: example\n");
+        let cache_dir = dir.path().join("cache");
+        let cache = ToolCache::new(&cache_dir, "c", &mcp).unwrap();
+        store(Some(&cache), &mcp, &[]).unwrap();
+        assert!(cache.read(SystemTime::now()).is_some());
+        assert!(ToolCache::new(&cache_dir, "c", &builtin).is_none());
+
+        let (kind, error) = store(None, &mcp, &[]).unwrap_err();
+        assert!(matches!(kind, Failure::Operation));
+        assert_eq!(error.to_string(), "could not resolve the cache directory");
+        assert!(store(None, &builtin, &[]).is_ok());
     }
 
     #[test]

@@ -53,14 +53,16 @@ pub struct ToolCache {
 }
 
 impl ToolCache {
-    /// The caller supplies the name of a loaded connector.
-    pub fn new(cache_dir: &Path, name: &str, endpoint: &Endpoint) -> Self {
-        Self {
+    /// The caller supplies the name of a loaded connector. Returns None for a
+    /// built-in connector: its tools come from this binary and cost nothing
+    /// to list, so a cached list could only be out of date.
+    pub fn new(cache_dir: &Path, name: &str, endpoint: &Endpoint) -> Option<Self> {
+        Some(Self {
             file: cache_dir
                 .join("connector-tools-v1")
                 .join(format!("{name}.json")),
-            fingerprint: fingerprint(endpoint),
-        }
+            fingerprint: fingerprint(endpoint)?,
+        })
     }
 
     /// Missing, unreadable, invalid, and mismatched entries can all be refetched.
@@ -104,7 +106,7 @@ impl ToolCache {
     }
 }
 
-fn fingerprint(endpoint: &Endpoint) -> [u8; 32] {
+fn fingerprint(endpoint: &Endpoint) -> Option<[u8; 32]> {
     // Store a digest only. Both the resolved URL and static headers may contain secrets.
     let mut hash = Sha256::new();
     let mut field = |bytes: &[u8]| {
@@ -121,6 +123,7 @@ fn fingerprint(endpoint: &Endpoint) -> [u8; 32] {
                 field(value.as_bytes());
             }
         }
+        Endpoint::Builtin(_) => return None,
         Endpoint::Stdio(endpoint) => {
             field(b"stdio");
             field(endpoint.config.command.as_bytes());
@@ -134,7 +137,7 @@ fn fingerprint(endpoint: &Endpoint) -> [u8; 32] {
             }
         }
     }
-    hash.finalize().into()
+    Some(hash.finalize().into())
 }
 
 #[cfg(test)]
@@ -146,6 +149,7 @@ mod tests {
         parse(
             "test.yml".into(),
             &format!("type: mcp\nurl: {url}\nheaders:\n  Authorization: Bearer {token}\n"),
+            &[],
         )
         .unwrap()
         .resolve(|_| unreachable!())
@@ -159,7 +163,8 @@ mod tests {
             dir.path(),
             "a",
             &endpoint("https://example.test/mcp", "token"),
-        );
+        )
+        .unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(100);
         assert!(cache.read(now).is_none());
         cache.write(&[], now).unwrap();
@@ -187,8 +192,9 @@ mod tests {
             let endpoint = parse(
                 "test.yml".into(),
                 &format!("type: mcp\ncommand: {command}\nargs: [{args}]\ncwd: {cwd}\nenv: {{{name}: {value}}}"),
+                &[],
             ).unwrap().resolve(|_| unreachable!()).unwrap();
-            fingerprint(&endpoint)
+            fingerprint(&endpoint).unwrap()
         };
         let original = fingerprint_of("fixture", "mcp", "/work", "TOKEN", "first");
         assert_eq!(
@@ -206,11 +212,22 @@ mod tests {
     }
 
     #[test]
+    fn builtin_connectors_are_never_cached() {
+        let endpoint = crate::builtin::BuiltinConnector {
+            connector: &crate::builtin::tests::Plain,
+        }
+        .resolve(|_| unreachable!())
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ToolCache::new(dir.path(), "a", &Endpoint::Builtin(endpoint)).is_none());
+    }
+
+    #[test]
     fn cache_matches_only_the_resolved_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let now = SystemTime::now();
         let url = "https://example.test/mcp?token=test-url-secret";
-        let cache = ToolCache::new(dir.path(), "a", &endpoint(url, "test-header-secret"));
+        let cache = ToolCache::new(dir.path(), "a", &endpoint(url, "test-header-secret")).unwrap();
         cache.write(&[], now).unwrap();
         assert!(cache.read(now).is_some());
         assert!(
@@ -219,11 +236,13 @@ mod tests {
                 "a",
                 &endpoint("https://example.test/new", "test-header-secret")
             )
+            .unwrap()
             .read(now)
             .is_none()
         );
         assert!(
             ToolCache::new(dir.path(), "a", &endpoint(url, "another-secret"))
+                .unwrap()
                 .read(now)
                 .is_none()
         );

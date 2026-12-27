@@ -22,7 +22,7 @@ use mfleet_connectors::{
     },
     oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
 };
-use mfleet_secrets::Secrets;
+use mfleet_secrets::{MissingSecret, Secrets};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -280,10 +280,10 @@ fn oauth_target(target: &Target) -> CliResult<(&HttpEndpoint, &TokenStore)> {
         anyhow!(
             "connector {:?} does not use OAuth{}",
             target.name,
-            if target.is_stdio() {
-                String::new()
-            } else {
+            if let Endpoint::Http(_) = target.endpoint {
                 format!("; add `auth: oauth` to {}", target.path.display())
+            } else {
+                String::new()
             },
         ),
     ))
@@ -356,16 +356,24 @@ fn resolve_target(
     let path = connector.path.clone();
     let metadata = std::mem::take(&mut connector.metadata);
     let require_access_token = connector.require_access_token;
-    let endpoint = connector
-        .resolve(|key| secrets.get(key))
-        .code(Failure::Config)?;
+    let endpoint = connector.resolve(|key| secrets.get(key)).map_err(|error| {
+        if error.is::<MissingSecret>() {
+            let fix = SecretsFix {
+                message: format!("{error:#}"),
+                command: format!("sops {}", shell_path(secrets.path())),
+            };
+            (Failure::Config, fix.into())
+        } else {
+            (Failure::Config, error)
+        }
+    })?;
     let tokens = match &endpoint {
         Endpoint::Http(endpoint) if endpoint.config.auth.is_some() => {
             Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?)
         }
         _ => None,
     };
-    let cache = mfleet_config::cache_dir().map(|dir| ToolCache::new(&dir, name, &endpoint));
+    let cache = mfleet_config::cache_dir().and_then(|dir| ToolCache::new(&dir, name, &endpoint));
     Ok(Target {
         name: name.to_owned(),
         path,
@@ -435,6 +443,37 @@ fn metadata_command(name: &str, field: &str) -> String {
         format!("mfleet connector show --metadata={field} {argument}")
     } else {
         format!("mfleet connector show {argument} --metadata={field}")
+    }
+}
+
+/// A secret that is missing from the secrets file, with the command that
+/// opens the file for editing. Search shows the command as the fix.
+#[derive(Debug)]
+struct SecretsFix {
+    message: String,
+    command: String,
+}
+
+impl std::fmt::Display for SecretsFix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n  run: {}", self.message, self.command)
+    }
+}
+
+impl std::error::Error for SecretsFix {}
+
+/// A path as one shell word, quoted only when it needs to be.
+fn shell_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = !text.is_empty()
+        && !text.starts_with('-')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    if plain {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
     }
 }
 
@@ -581,6 +620,10 @@ async fn connect(
                 .join(format!("{}.log", target.name));
             McpClient::connect_stdio(endpoint, &path, shutdown, deadline).await
         }
+        Endpoint::Builtin(endpoint) => Ok(McpClient::connect_builtin(
+            endpoint,
+            mfleet_config::state_dir().as_deref(),
+        )),
     };
     result.map_err(|error| connector_failure(&target.name, error))
 }
@@ -602,7 +645,11 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
 async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", target.path.display()).code(Failure::Operation)?;
-    writeln!(stdout, "Type: mcp").code(Failure::Operation)?;
+    let kind = match &target.endpoint {
+        Endpoint::Builtin(_) => "builtin",
+        Endpoint::Http(_) | Endpoint::Stdio(_) => "mcp",
+    };
+    writeln!(stdout, "Type: {kind}").code(Failure::Operation)?;
     if target.require_access_token {
         writeln!(stdout, "Tool calls require an access token.").code(Failure::Operation)?;
     }
@@ -639,6 +686,10 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
                     writeln!(stdout, "  {name}: {value}").code(Failure::Operation)?;
                 }
             }
+        }
+        Endpoint::Builtin(endpoint) => {
+            let name = endpoint.config.connector.name();
+            writeln!(stdout, "Built-in: {name}").code(Failure::Operation)?;
         }
     }
     if let Endpoint::Http(endpoint) = &target.endpoint
@@ -953,4 +1004,20 @@ fn open_browser(url: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_path_quotes_only_when_needed() {
+        assert_eq!(
+            shell_path(Path::new("/home/a/.config/mfleet/secrets.sops.yml")),
+            "/home/a/.config/mfleet/secrets.sops.yml"
+        );
+        assert_eq!(shell_path(Path::new("/a b/it's")), "'/a b/it'\\''s'");
+        assert_eq!(shell_path(Path::new("-x")), "'-x'");
+        assert_eq!(shell_path(Path::new("")), "''");
+    }
 }

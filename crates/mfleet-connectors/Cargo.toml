@@ -24,9 +24,14 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "s
 tokio-util.workspace = true
 url.workspace = true
 
+[features]
+# Registers the test-secrets built-in connector. Only mfleet's dev-dependencies
+# enable it, so it is in the binary that `cargo test` builds and nowhere else.
+test-fixtures = []
+
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "test-util"] }
 
 [lints]
 workspace = true

@@ -5,7 +5,7 @@ pub use encrypted_file::{EncryptedFile, age_recipients};
 use std::{
     cell::OnceCell,
     ffi::{OsStr, OsString},
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -18,12 +18,13 @@ pub const FILE_NAME: &str = "secrets.sops.yml";
 
 /// Secrets from `secrets.sops.yml`, decrypted with `sops` on first use.
 ///
-/// The file is decrypted once per `Secrets` and the result kept; a failed run
-/// is tried again on the next call. The CLI makes one `Secrets` per process.
-/// Decrypted values stay in memory and are never written to disk.
+/// The file is decrypted once per `Secrets` and the result kept, a failure
+/// included, so sops runs at most once. The CLI makes one `Secrets` per
+/// process. Decrypted values stay in memory and are never written to disk.
 pub struct Secrets {
     path: PathBuf,
-    tree: OnceCell<Value>,
+    /// The decrypted tree, or the decryption error as text.
+    tree: OnceCell<Result<Value, String>>,
     /// Always `sops` outside tests.
     program: OsString,
 }
@@ -38,24 +39,41 @@ impl Secrets {
     }
 
     /// Returns the string at a dotted key path such as `github.token`.
-    /// The file is decrypted on the first successful call only.
+    /// The file is decrypted on the first call that finds it.
     pub fn get(&self, key: &str) -> Result<String> {
-        let tree = match self.tree.get() {
-            Some(tree) => tree,
-            None => {
-                if !self.path.is_file() {
-                    bail!(
-                        "secret {key:?} is referenced, but the secrets file {} does not exist",
-                        self.path.display()
-                    );
-                }
-                let tree = decrypt(&self.program, &self.path)?;
-                self.tree.get_or_init(|| tree)
-            }
-        };
-        lookup(tree, key, &self.path)
+        if self.tree.get().is_none() && !self.path.is_file() {
+            return Err(MissingSecret(format!(
+                "secret {key:?} is referenced, but the secrets file {} does not exist",
+                self.path.display()
+            ))
+            .into());
+        }
+        let tree = self.tree.get_or_init(|| {
+            decrypt(&self.program, &self.path).map_err(|error| format!("{error:#}"))
+        });
+        match tree {
+            Ok(tree) => lookup(tree, key, &self.path),
+            Err(error) => bail!("{error}"),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
+
+/// A key that the secrets file lacks, or a missing secrets file. Editing the
+/// file with `sops` fixes it, unlike a failed decryption.
+#[derive(Debug)]
+pub struct MissingSecret(String);
+
+impl fmt::Display for MissingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingSecret {}
 
 fn decrypt(program: impl AsRef<OsStr>, path: &Path) -> Result<Value> {
     let output = match Command::new(program)
@@ -91,7 +109,9 @@ fn lookup(tree: &Value, key: &str, path: &Path) -> Result<String> {
     match value {
         Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => bail!("secret {key:?} in {} is not a string", path.display()),
-        None => bail!("secret {key:?} not found in {}", path.display()),
+        None => {
+            Err(MissingSecret(format!("secret {key:?} not found in {}", path.display())).into())
+        }
     }
 }
 
@@ -149,7 +169,9 @@ mod tests {
     fn missing_file_is_reported_before_running_sops() {
         let dir = std::env::temp_dir().join("mfleet-secrets-test-missing");
         let secrets = Secrets::from_config_dir(&dir);
-        let error = secrets.get("a.b").unwrap_err().to_string();
+        let error = secrets.get("a.b").unwrap_err();
+        assert!(error.is::<MissingSecret>());
+        let error = error.to_string();
         assert!(error.contains("\"a.b\""), "{error}");
         assert!(
             error.contains(&dir.join(FILE_NAME).display().to_string()),
@@ -186,7 +208,39 @@ mod tests {
         };
         assert_eq!(secrets.get("a.b").unwrap(), "v");
         assert_eq!(secrets.get("c").unwrap(), "w");
-        assert!(secrets.get("missing").is_err());
+        assert!(secrets.get("missing").unwrap_err().is::<MissingSecret>());
+        assert!(!secrets.get("a").unwrap_err().is::<MissingSecret>());
+        assert_eq!(std::fs::read_to_string(runs).unwrap(), "run\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_decryption_is_kept_and_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let program = dir.path().join("failing-sops");
+        let script = format!(
+            "#!/bin/sh\necho run >> '{}'\necho 'no key' >&2\nexit 1\n",
+            runs.display()
+        );
+        let status = Command::new("sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+            .arg(&script)
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.path().join(FILE_NAME), "encrypted").unwrap();
+        let secrets = Secrets {
+            program: program.into(),
+            ..Secrets::from_config_dir(dir.path())
+        };
+        let first = format!("{:#}", secrets.get("a").unwrap_err());
+        assert!(first.starts_with("sops could not decrypt "), "{first}");
+        assert!(first.ends_with(":\nno key"), "{first}");
+        let second = secrets.get("b").unwrap_err();
+        assert_eq!(format!("{second:#}"), first);
+        assert!(!second.is::<MissingSecret>());
         assert_eq!(std::fs::read_to_string(runs).unwrap(), "run\n");
     }
 
