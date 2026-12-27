@@ -1984,6 +1984,7 @@ async fn stdio_second_ctrl_c_skips_the_grace_period_and_reaps_the_server() {
 }
 
 const ACCESS_REQUIRED: &str = "require_access_token: true\n";
+const WAIT_FOR_ACCESS_TOKEN: &str = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token.";
 
 fn access_file(config: &TempDir) -> std::path::PathBuf {
     config.path().join("state/access-tokens.yml")
@@ -2049,9 +2050,12 @@ async fn call_with_token(
 #[tokio::test]
 async fn access_refuses_redirected_streams_before_reading_configuration() {
     let config = tempfile::tempdir().unwrap();
+    let expected = format!(
+        "error: `mfleet connector access` is meant for the user to run in their own terminal. {WAIT_FOR_ACCESS_TOKEN}\n"
+    );
     let output = run(&config, &["access", "test"], None, 2).await;
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("own terminal"));
+    assert_eq!(output.stderr, expected.as_bytes());
     assert!(!config.path().join("state").exists());
 
     if !python3_available() {
@@ -2060,7 +2064,7 @@ async fn access_refuses_redirected_streams_before_reading_configuration() {
     for streams in ["i", "o"] {
         let output = access_in_terminal(&config, streams, &["test"], 2).await;
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("own terminal"));
+        assert_eq!(output.stderr, expected.as_bytes());
     }
 }
 
@@ -2188,14 +2192,15 @@ async fn access_denials_do_not_contact_the_server() {
         let output = call_with_token(&config, "test", "echo", token, PAYLOAD, &[], 5).await;
         assert!(!contacted.load(Ordering::SeqCst));
         assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("mfleet connector access test"));
-        if token == Some(wrong_tool) {
-            assert!(stderr.contains("does not allow this tool"));
-            assert!(!stderr.contains("private-tool"));
+        let reason = if token == Some(wrong_tool) {
+            "The access token for test does not allow this tool."
         } else {
-            assert!(stderr.contains("test needs an access token from the user"));
-        }
+            "test needs an access token from the user."
+        };
+        let expected = format!(
+            "error: {reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with `mfleet connector access test`.\n"
+        );
+        assert_eq!(output.stderr, expected.as_bytes());
     }
     let stored = fs::read_to_string(store).unwrap();
     assert!(!stored.contains(&digest(expired)));

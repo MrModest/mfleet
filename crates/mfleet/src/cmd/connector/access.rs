@@ -17,10 +17,14 @@ use super::{
     resolve_target, shell_arg, state_dir,
 };
 
+const WAIT_FOR_ACCESS_TOKEN: &str = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token.";
+
 pub(super) fn require_terminal(stdin: bool, stdout: bool) -> CliResult<()> {
     (stdin && stdout)
         .then_some(())
-        .context("mfleet connector access is meant for the user to run in their own terminal")
+        .with_context(|| {
+            format!("`mfleet connector access` is meant for the user to run in their own terminal. {WAIT_FOR_ACCESS_TOKEN}")
+        })
         .code(Failure::Usage)
 }
 
@@ -86,24 +90,20 @@ pub(super) fn authorize(name: &str, tool: &str, token: Option<&str>) -> CliResul
         }
         None => Authorization::InvalidToken,
     };
-    let hint = || format!("mfleet connector access {}", shell_arg(name));
-    match authorization {
-        Authorization::Granted => Ok(()),
-        Authorization::InvalidToken => Err((
-            Failure::Authorization,
-            anyhow!(
-                "{name} needs an access token from the user. They create one with: {}",
-                hint()
-            ),
-        )),
-        Authorization::ToolNotAllowed => Err((
-            Failure::Authorization,
-            anyhow!(
-                "the access token for {name} does not allow this tool. The user can create one with: {}",
-                hint()
-            ),
-        )),
-    }
+    let reason = match authorization {
+        Authorization::Granted => return Ok(()),
+        Authorization::InvalidToken => format!("{name} needs an access token from the user."),
+        Authorization::ToolNotAllowed => {
+            format!("The access token for {name} does not allow this tool.")
+        }
+    };
+    Err((
+        Failure::Authorization,
+        anyhow!(
+            "{reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with `mfleet connector access {}`.",
+            shell_arg(name)
+        ),
+    ))
 }
 
 fn parse_duration(value: &str) -> Result<TimeDelta> {
@@ -193,6 +193,7 @@ mod tests {
             let (code, error) = require_terminal(stdin, stdout).unwrap_err();
             assert!(matches!(code, Failure::Usage));
             assert!(error.to_string().contains("own terminal"));
+            assert!(error.to_string().contains(WAIT_FOR_ACCESS_TOKEN));
         }
     }
 

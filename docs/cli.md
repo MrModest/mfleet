@@ -168,7 +168,7 @@ Access tokens, refresh tokens, and a client secret are redacted from output like
 
 Set `require_access_token: true` in an HTTP or stdio connector file to make an agent ask you for a grant before it calls a tool. This is a guardrail for well-meaning agents. It provides no security boundary against a process that can create a terminal or edit your files.
 
-Run `mfleet connector access <name>` in your own terminal. Both stdin and stdout must be terminals. The command exits 2 if either stream is redirected and exits 3 if the connector has access tokens disabled. A grant defaults to 24 hours. Use `--expires-in` with a positive whole number of minutes, hours, or days, for example `30m`, `2h`, or `1d`.
+Run `mfleet connector access <name>` in your own terminal. Both stdin and stdout must be terminals. If either stream is redirected, the command exits 2 and directs the agent to ask the user and wait for the token. The command exits 3 if the connector has access tokens disabled. A grant defaults to 24 hours. Use `--expires-in` with a positive whole number of minutes, hours, or days, for example `30m`, `2h`, or `1d`.
 
 ```sh
 mfleet connector access gmail --expires-in 2h --tool-matches '^(get|list|search)_' --read-only
@@ -184,7 +184,7 @@ The command prints the token, its UTC expiry time, and the exact names it allows
 mfleet connector call gmail search_messages --access-token "$token" '{"query":"is:unread"}'
 ```
 
-If a protected call has no usable token for that connector and tool, mfleet exits 5 before contacting the server. The error names the connector and gives the command the user can run to create a token. If the connector has access tokens disabled, mfleet ignores the flag for authorization. Supplied token values are redacted from output and server logs. `connector show` reports when tool calls require a token. Listing connectors, searching tools, reading metadata, and requesting tool help work without one.
+If a protected call has no usable token for that connector and tool, mfleet exits 5 before contacting the server. The error names the connector, tells the agent to ask the user and wait for the token, and gives the user the command to run. If the connector has access tokens disabled, mfleet ignores the flag for authorization. Supplied token values are redacted from output and server logs. `connector show` reports when tool calls require a token. Listing connectors, searching tools, reading metadata, and requesting tool help work without one.
 
 The grant file is `<state dir>/access-tokens.yml`, alongside [the OAuth token file](#token-file). It holds a SHA-256 digest of each token, the connector name, the allowed tool names, and the creation and expiry times. It holds no plaintext tokens and needs no sops setup. mfleet removes expired entries when it checks or writes the file. It takes an exclusive lock on `access-tokens.yml.lock` and writes updates to a temporary file with mode 0600 before renaming it into place.
 
@@ -207,6 +207,8 @@ Search exits 0 if at least one tool list was searched, even if it was empty, no 
 ## Output
 
 **Never silently hide a broken connector.** Connector output makes every failure visible in the result itself, with the connector, the reason, and the fix command when one exists. If a connector was skipped or its cached data was used, say so explicitly. This lets the agent judge whether the task needs that connector and, if it does, ask the user to fix it instead of working around it. The output informs; it does not tell the agent to stop. Text output puts one neutral line under the problems heading, and each fix is a plain `Run:` or `Check:` line. In `--json`, `fix` holds the command text alone.
+
+Access-token denials are an exception to the neutral wording rule. When a call lacks a usable access token or `connector access` refuses to run outside a terminal, the error tells the agent never to run `mfleet connector access` itself. The agent should raise the issue with the user and wait for the token.
 
 Commands print human-readable output by default. `--json` prints machine-readable output where a command supports it.
 
