@@ -277,7 +277,7 @@ impl McpClient {
                 return self
                     .builtin_request(
                         connector.list_tools(context),
-                        DISCOVERY_TIMEOUT,
+                        RequestKind::Discovery,
                         "could not list built-in tools",
                         "timed out listing built-in tools",
                     )
@@ -316,7 +316,7 @@ impl McpClient {
                 let result = self
                     .builtin_request(
                         call,
-                        TOOL_TIMEOUT,
+                        RequestKind::Tool,
                         "built-in tool call failed",
                         "timed out waiting for the built-in tool",
                     )
@@ -338,15 +338,18 @@ impl McpClient {
     }
 
     /// Errors from a built-in connector are redacted like a server's.
+    /// A discovery timeout marks the connector unavailable, as for an MCP
+    /// server, so `show`, `call --help` and search point to its prerequisites.
     async fn builtin_request<T>(
         &self,
         request: impl Future<Output = Result<T>>,
-        duration: Duration,
+        kind: RequestKind,
         failure: &'static str,
         elapsed: &'static str,
     ) -> Result<T> {
-        wait_for_reply(None, duration, request, elapsed)
+        wait_for_reply(None, kind.timeout(), request, elapsed)
             .await
+            .map_err(|error| kind.elapsed_error(error))
             .and_then(|result| result.context(failure))
             .map_err(|error| self.redactor.error(error))
     }
@@ -567,7 +570,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::builtin::tests::{Broken, Plain, Probe};
+    use crate::builtin::tests::{Broken, Hangs, Plain, Probe};
 
     fn redactor() -> Redactor {
         Redactor::new(&["tok".into(), "tok%2Fen".into(), String::new()])
@@ -663,6 +666,28 @@ mod tests {
         let client = McpClient::connect_builtin(endpoint, None);
         let tools = client.list_tools().await;
         client.finish(tools).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn builtin_discovery_timeouts_mark_the_connector_unavailable() {
+        let error = client_tools(&builtin(&Hangs)).await.unwrap_err();
+        assert!(error.is::<ServerUnavailable>(), "{error:#}");
+        assert_eq!(
+            format!("{error:#}"),
+            "timed out listing built-in tools: deadline has elapsed"
+        );
+        // A slow tool is not an unavailable connector.
+        let error = call_error(&builtin(&Hangs), "slow").await;
+        assert_eq!(
+            error,
+            "timed out waiting for the built-in tool: deadline has elapsed"
+        );
+        let client = McpClient::connect_builtin(&builtin(&Hangs), None);
+        let error = client
+            .call_tool("slow".into(), JsonObject::new())
+            .await
+            .unwrap_err();
+        assert!(!error.is::<ServerUnavailable>(), "{error:#}");
     }
 
     #[tokio::test]

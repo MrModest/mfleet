@@ -391,7 +391,11 @@ fn a_builtin_secret_reaches_its_connector_and_is_redacted() {
     let show = run(&config, &["show", "ex"], 0);
     assert!(stdout(&show).contains("  reveal  Quote the secret token back.\n"));
     let call = run(&config, &["call", "ex", "reveal", "{}"], 0);
-    assert_eq!(stdout(&call), "token is [redacted]\n");
+    let state = config.path().join("state/builtin/test-secrets");
+    assert_eq!(
+        stdout(&call),
+        format!("token is [redacted]\nstate in {}\n", state.display())
+    );
     let json = run(&config, &["call", "ex", "reveal", "{}", "--json"], 0);
     assert!(!stdout(&json).contains(TOKEN), "{}", stdout(&json));
 }

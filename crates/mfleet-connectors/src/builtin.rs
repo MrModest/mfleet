@@ -208,6 +208,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Takes 60 seconds to list its tools, longer than discovery allows, and
+    /// its one tool never answers.
+    pub(crate) struct Hangs;
+
+    #[async_trait]
+    impl Builtin for Hangs {
+        fn name(&self) -> &'static str {
+            "hangs"
+        }
+
+        async fn list_tools(&self, _: &Context) -> Result<Vec<Tool>> {
+            // Slower than discovery, faster than a tool call, so a call gets
+            // past the name check and then waits on the tool.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(vec![Tool::new("slow", "Never answers.", schema())])
+        }
+
+        async fn call_tool(&self, _: &Context, _: &str, _: JsonObject) -> Result<CallToolResult> {
+            std::future::pending().await
+        }
+    }
+
     /// Cannot list its tools.
     pub(crate) struct Broken;
 
