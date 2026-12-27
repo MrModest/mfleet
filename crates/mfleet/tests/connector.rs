@@ -2010,7 +2010,6 @@ async fn access_in_terminal(config: &TempDir, streams: &str, args: &[&str], code
 }
 
 fn minted_access_token(output: &Output, allowed: &str) -> (String, chrono::DateTime<chrono::Utc>) {
-    assert!(output.stderr.is_empty());
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
     let (header, listed) = stdout
         .split_once("Allowed tools:\n")
@@ -2063,6 +2062,15 @@ async fn access_refuses_redirected_streams_before_reading_configuration() {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("own terminal"));
     }
+}
+
+#[tokio::test]
+async fn access_help_explains_regexp_anchors() {
+    let config = tempfile::tempdir().unwrap();
+    let output = run(&config, &["access", "--help"], None, 0).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Match anywhere in a tool name unless anchored with ^ or $"));
+    assert!(stdout.contains("get_ also matches forget_all_mail"));
 }
 
 #[tokio::test]
@@ -2147,14 +2155,37 @@ async fn access_mints_a_frozen_grant_and_redacts_a_call_reply() {
     let store = access_file(&config);
     assert!(!store.exists());
 
+    let output = access_in_terminal(
+        &config,
+        "io",
+        &["test", "--tool-matches", "^leak$", "--read-only"],
+        1,
+    )
+    .await;
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"warning: --read-only skipped \"leak\" because readOnlyHint is missing or false\nerror: no tools match the access token filters\n"
+    );
+    assert!(!store.exists());
+
     let start = chrono::Utc::now();
     let output = access_in_terminal(
         &config,
         "io",
-        &["test", "--tool-matches", "^(echo|brief)$", "--read-only"],
+        &[
+            "test",
+            "--tool-matches",
+            "^(echo|brief|leak)$",
+            "--read-only",
+        ],
         0,
     )
     .await;
+    assert_eq!(
+        output.stderr,
+        b"warning: --read-only skipped \"brief\" because readOnlyHint is missing or false\nwarning: --read-only skipped \"leak\" because readOnlyHint is missing or false\n"
+    );
     let (token, expiry) = minted_access_token(&output, "  \"echo\"\n");
     let lifetime = chrono::TimeDelta::hours(24);
     assert!((start + lifetime..=chrono::Utc::now() + lifetime).contains(&expiry));
@@ -2236,6 +2267,7 @@ async fn stdio_grants_redact_output_and_logs() {
     assert!(!log.exists());
 
     let output = access_in_terminal(&config, "io", &["local", "--read-only"], 1).await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--read-only skipped \"stdio_echo\""));
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("the server provides no readOnlyHint annotations")
@@ -2244,6 +2276,7 @@ async fn stdio_grants_redact_output_and_logs() {
 
     let start = chrono::Utc::now();
     let output = access_in_terminal(&config, "io", &["local", "--expires-in", "30m"], 0).await;
+    assert!(output.stderr.is_empty());
     let (token, expiry) = minted_access_token(&output, "  \"stdio_echo\"\n");
     let lifetime = chrono::TimeDelta::minutes(30);
     assert!((start + lifetime..=chrono::Utc::now() + lifetime).contains(&expiry));

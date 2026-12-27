@@ -66,7 +66,9 @@ pub enum Command {
         /// Grant lifetime, for example 30m, 2h, or 1d.
         #[arg(long, default_value = "24h")]
         expires_in: String,
-        /// Regular expression matched against each full tool name.
+        /// Match anywhere in a tool name unless anchored with ^ or $.
+        ///
+        /// For example, get_ also matches forget_all_mail. Use ^get_ to match names starting with get_.
         #[arg(long, value_name = "REGEXP")]
         tool_matches: Option<String>,
         /// Allow only tools whose server sets readOnlyHint to true.

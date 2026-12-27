@@ -132,6 +132,9 @@ fn write(dir: &Path, path: &Path, grants: &Grants) -> Result<()> {
         .with_context(|| format!("could not write {}", temp.path().display()))?;
     temp.persist(path)
         .with_context(|| format!("could not replace {}", path.display()))?;
+    File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("could not sync {}", dir.display()))?;
     Ok(())
 }
 

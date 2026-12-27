@@ -49,7 +49,13 @@ pub(super) fn run(
     let mut target = resolve_target(&config, &Secrets::from_config_dir(&config), name, connector)?;
     target.run(async |target, shutdown| {
         let tools = discover(target, shutdown).await?;
-        let names = allowed_tools(&tools, pattern.as_ref(), read_only).code(Failure::Operation)?;
+        let names = allowed_tools(
+            &tools,
+            pattern.as_ref(),
+            read_only,
+            &mut io::stderr().lock(),
+        )
+        .code(Failure::Operation)?;
         let (token, expires_at) = access::mint(&dir, name.to_owned(), names.clone(), lifetime)
             .code(Failure::Operation)?;
 
@@ -126,22 +132,41 @@ async fn discover(target: &mut Target, shutdown: Shutdown) -> CliResult<Vec<Tool
         .map_err(|error| connector_failure(&target.name, error))
 }
 
-fn allowed_tools(tools: &[Tool], pattern: Option<&Regex>, read_only: bool) -> Result<Vec<String>> {
+fn allowed_tools(
+    tools: &[Tool],
+    pattern: Option<&Regex>,
+    read_only: bool,
+    warnings: &mut impl Write,
+) -> Result<Vec<String>> {
     let read_only_hint = |tool: &Tool| {
         tool.annotations
             .as_ref()
             .and_then(|annotations| annotations.read_only_hint)
     };
+    let mut names = Vec::new();
+    let mut excluded = Vec::new();
+    for tool in tools
+        .iter()
+        .filter(|tool| pattern.is_none_or(|pattern| pattern.is_match(&tool.name)))
+    {
+        if read_only && read_only_hint(tool) != Some(true) {
+            excluded.push(tool.name.as_ref());
+        } else {
+            names.push(tool.name.to_string());
+        }
+    }
+    excluded.sort_unstable();
+    excluded.dedup();
+    for name in excluded {
+        writeln!(
+            warnings,
+            "warning: --read-only skipped {name:?} because readOnlyHint is missing or false"
+        )?;
+    }
     ensure!(
         !read_only || tools.iter().any(|tool| read_only_hint(tool).is_some()),
         "the server provides no readOnlyHint annotations"
     );
-    let mut names: Vec<_> = tools
-        .iter()
-        .filter(|tool| pattern.is_none_or(|pattern| pattern.is_match(&tool.name)))
-        .filter(|tool| !read_only || read_only_hint(tool) == Some(true))
-        .map(|tool| tool.name.to_string())
-        .collect();
     ensure!(!names.is_empty(), "no tools match the access token filters");
     names.sort_unstable();
     names.dedup();
@@ -209,7 +234,7 @@ mod tests {
         ];
         let pattern = Regex::new(r"^mail\.").unwrap();
         assert_eq!(
-            allowed_tools(&tools, None, false).unwrap(),
+            allowed_tools(&tools, None, false, &mut io::sink()).unwrap(),
             [
                 "mail.guess",
                 "mail.read",
@@ -219,15 +244,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            allowed_tools(&tools, Some(&pattern), false).unwrap(),
+            allowed_tools(&tools, Some(&pattern), false, &mut io::sink()).unwrap(),
             ["mail.guess", "mail.read", "mail.unknown", "mail.write"]
         );
         assert_eq!(
-            allowed_tools(&tools, None, true).unwrap(),
+            allowed_tools(&tools, None, true, &mut io::sink()).unwrap(),
             ["mail.read", "other.read"]
         );
         assert_eq!(
-            allowed_tools(&tools, Some(&pattern), true).unwrap(),
+            allowed_tools(&tools, Some(&pattern), true, &mut io::sink()).unwrap(),
             ["mail.read"]
         );
     }
@@ -239,17 +264,35 @@ mod tests {
         let tools = [tool("edit", json!({"readOnlyHint": false}))];
         let pattern = Regex::new("^missing$").unwrap();
         for error in [
-            allowed_tools(&tools, Some(&pattern), false).unwrap_err(),
-            allowed_tools(&tools, None, true).unwrap_err(),
+            allowed_tools(&tools, Some(&pattern), false, &mut io::sink()).unwrap_err(),
+            allowed_tools(&tools, None, true, &mut io::sink()).unwrap_err(),
         ] {
             assert_eq!(error.to_string(), "no tools match the access token filters");
         }
 
         let tools = [tool("unknown", json!({"title": "Unknown"}))];
-        let error = allowed_tools(&tools, None, true).unwrap_err();
+        let error = allowed_tools(&tools, None, true, &mut io::sink()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "the server provides no readOnlyHint annotations"
+        );
+    }
+
+    #[test]
+    fn regexp_searches_tool_names_unless_anchored() {
+        let tools = [
+            tool("get_inbox", serde_json::Value::Null),
+            tool("forget_all_mail", serde_json::Value::Null),
+        ];
+        let pattern = Regex::new("get_").unwrap();
+        assert_eq!(
+            allowed_tools(&tools, Some(&pattern), false, &mut io::sink()).unwrap(),
+            ["forget_all_mail", "get_inbox"]
+        );
+        let pattern = Regex::new("^get_").unwrap();
+        assert_eq!(
+            allowed_tools(&tools, Some(&pattern), false, &mut io::sink()).unwrap(),
+            ["get_inbox"]
         );
     }
 }
