@@ -3,11 +3,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
-use mfleet_connectors::{
+use crate::{
     builtin::{Builtin, Context, async_trait},
     mcp::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations},
 };
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 /// Registered as `builtin: example`.
@@ -56,6 +56,7 @@ impl Builtin for Example {
                 .duration_since(UNIX_EPOCH)?
                 .as_secs()
                 .to_string(),
+            // mfleet checks the name against list_tools before calling.
             _ => bail!("unknown tool {tool:?}"),
         };
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))

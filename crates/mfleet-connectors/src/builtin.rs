@@ -1,5 +1,14 @@
 //! Built-in connectors: tool providers written in Rust and compiled into the
 //! binary. See `docs/adr/0002-built-in-connectors.md`.
+//!
+//! Each connector is a module here. To add one, create `builtin/<name>.rs`
+//! (or `builtin/<name>/mod.rs`), and add its `mod` line and its entry in
+//! `BUILTINS`. To remove one, delete those, its file or folder, its tests,
+//! and any dependency in Cargo.toml that only it used.
+
+mod example;
+#[cfg(debug_assertions)]
+mod test_secrets;
 
 use std::{
     collections::BTreeMap,
@@ -13,8 +22,16 @@ pub use async_trait::async_trait;
 
 use crate::mcp::{CallToolResult, JsonObject, Tool};
 
-/// A built-in connector. Each one lives in its own crate under
-/// `crates/connectors/` and is listed in the binary's registry.
+/// Every built-in connector, by the name a connector file gives in `builtin:`.
+pub static BUILTINS: &[&dyn Builtin] = &[
+    &example::Example,
+    // Only in debug builds, which the integration tests use.
+    #[cfg(debug_assertions)]
+    &test_secrets::TestSecrets,
+];
+
+/// A built-in connector, in its own module next to this one and listed in
+/// `BUILTINS`.
 ///
 /// Tools and results use the same rmcp types as MCP servers, so search,
 /// access grants (`readOnlyHint`) and output treat both kinds alike.
@@ -140,7 +157,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::mcp::ContentBlock;
 
-    /// Needs one secret and quotes it back, in a result and in an error.
+    /// Needs one secret and quotes it back in its tool list and its result.
     pub(crate) struct Probe;
 
     #[async_trait]
@@ -154,10 +171,12 @@ pub(crate) mod tests {
         }
 
         async fn list_tools(&self, context: &Context) -> Result<Vec<Tool>> {
-            anyhow::bail!(
-                "listing failed for {}",
-                context.secret("token").unwrap_or("unset")
-            )
+            let token = context.secret("token").unwrap_or("unset");
+            Ok(vec![Tool::new(
+                "reveal",
+                format!("Knows {token}."),
+                schema(),
+            )])
         }
 
         async fn call_tool(
@@ -181,16 +200,34 @@ pub(crate) mod tests {
         }
 
         async fn list_tools(&self, _: &Context) -> Result<Vec<Tool>> {
-            let schema = serde_json::json!({"type": "object"});
-            let serde_json::Value::Object(schema) = schema else {
-                unreachable!()
-            };
-            Ok(vec![Tool::new("noop", "Does nothing.", schema)])
+            Ok(vec![Tool::new("noop", "Does nothing.", schema())])
         }
 
         async fn call_tool(&self, _: &Context, _: &str, _: JsonObject) -> Result<CallToolResult> {
             anyhow::bail!("plain has no tools")
         }
+    }
+
+    /// Cannot list its tools.
+    pub(crate) struct Broken;
+
+    #[async_trait]
+    impl Builtin for Broken {
+        fn name(&self) -> &'static str {
+            "broken"
+        }
+
+        async fn list_tools(&self, _: &Context) -> Result<Vec<Tool>> {
+            anyhow::bail!("the tool list is broken")
+        }
+
+        async fn call_tool(&self, _: &Context, _: &str, _: JsonObject) -> Result<CallToolResult> {
+            unreachable!("mfleet checks the tool name first")
+        }
+    }
+
+    fn schema() -> JsonObject {
+        JsonObject::from_iter([("type".to_owned(), "object".into())])
     }
 
     #[test]

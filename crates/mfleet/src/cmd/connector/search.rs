@@ -319,13 +319,13 @@ async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) ->
     match outcome {
         Ok(tools) => {
             let tools: Vec<_> = tools.iter().map(ToolSummary::from).collect();
-            let result = cache
-                .as_ref()
-                .map_or_else(
-                    || Err(anyhow!("could not resolve the cache directory")),
-                    |cache| cache.write(&tools, SystemTime::now()),
-                )
-                .code(Failure::Operation);
+            let result = match &cache {
+                Some(cache) => cache.write(&tools, SystemTime::now()),
+                // Built-in tool lists are never cached.
+                None if target.is_builtin() => Ok(()),
+                None => Err(anyhow!("could not resolve the cache directory")),
+            }
+            .code(Failure::Operation);
             Completed {
                 name: target.name,
                 tools: Some(tools),

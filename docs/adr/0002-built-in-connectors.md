@@ -6,15 +6,15 @@ Accepted, 2026-12-27.
 
 ## Context
 
-Some tool providers should be written in Rust inside this repository instead of run as third-party MCP servers. The first will be Gmail, because a Gmail MCP server holds the keys to someone's mail and the owner does not trust the available ones. A built-in connector must behave like any other connector: `list`, `show` (with `--metadata`), `call` (with `--help`), search with its cache and problem footnotes, `require_access_token`, redaction, and the exit codes in [docs/cli.md](../cli.md).
+Some tool providers should be written in Rust inside this repository instead of run as third-party MCP servers. The first will be Gmail, because a Gmail MCP server holds the keys to someone's mail and the owner does not trust the available ones. A built-in connector must behave like any other connector: `list`, `show` (with `--metadata`), `call` (with `--help`), search and its problem footnotes, `require_access_token`, redaction, and the exit codes in [docs/cli.md](../cli.md).
 
-The core crates may know that built-in connectors exist, but must not depend on any one of them. Deleting a connector should cost its folder, one registry line and one dependency line.
+Removing a built-in connector must cost only its own code: its module, its `mod` line and registry entry, its tests, and any dependency only it used. No other code may name a particular connector.
 
 ## Decision
 
 ### Interface
 
-A built-in connector implements the `Builtin` trait from `mfleet_connectors::builtin`:
+A built-in connector implements the `Builtin` trait in `mfleet_connectors::builtin`:
 
 ```rust
 #[async_trait]
@@ -27,27 +27,27 @@ pub trait Builtin: Sync {
 }
 ```
 
-`Tool`, `ToolAnnotations`, `CallToolResult`, `ContentBlock` and `JsonObject` are rmcp's model types, re-exported from `mfleet_connectors::mcp`. They are the types MCP servers already return. Search ranks the same `Tool` names and descriptions, `connector access --read-only` reads the same `readOnlyHint`, and `call` prints the same `CallToolResult`, so none of that code knows which kind of connector it has.
+`Tool`, `ToolAnnotations`, `CallToolResult`, `ContentBlock` and `JsonObject` are rmcp's model types, re-exported from `mfleet_connectors::mcp`. They are the types MCP servers already return. Search ranks the same `Tool` names and descriptions, `connector access --read-only` reads the same `readOnlyHint`, and `call` prints the same `CallToolResult`, so that code does not need to know which kind of connector it has.
 
-The trait is async because real connectors make HTTP requests. It uses `async_trait`, which `mfleet-connectors` already depends on and re-exports, because the registry holds `&dyn Builtin` and native `async fn` in traits cannot be used through `dyn`.
+The trait is async because real connectors make HTTP requests. It uses `async_trait`, re-exported from `mfleet_connectors::builtin`, because the registry holds `&dyn Builtin` and native `async fn` in traits cannot be used through `dyn`.
 
-A connector returns `Err` when it fails itself, such as an unknown tool or an unreachable API. mfleet then exits 4, like an MCP protocol failure. A tool that ran and failed returns `CallToolResult::error`, and mfleet exits 1, like an MCP result with `isError: true`.
+A connector returns `Err` when it fails itself, such as an unreachable API, and mfleet exits 4, like an MCP protocol failure. A tool that ran and failed returns `CallToolResult::error`, and mfleet exits 1, like an MCP result with `isError: true`. mfleet checks the tool name against `list_tools` before it calls `call_tool`. An unknown name exits 4 with `built-in tool call failed: unknown tool "<name>"`, as an MCP server's error for an unknown tool does today (`protocol_error_exits_four`). Every connector behaves the same way without handling it itself.
 
-### Registry
+### Layout and registry
 
-The registry is a static list in the binary, `crates/mfleet/src/builtins.rs`:
+Each built-in connector is a module of `mfleet-connectors`: `src/builtin/<name>.rs`, or a `src/builtin/<name>/` folder once it needs several files. The registry sits next to the trait in `src/builtin.rs`:
 
 ```rust
-pub(crate) static BUILTINS: &[&dyn Builtin] = &[&mfleet_connector_example::Example];
+mod example;
+
+pub static BUILTINS: &[&dyn Builtin] = &[&example::Example];
 ```
 
-The binary passes it to `mfleet_connectors::load` and `list`. Only the binary names a concrete connector, so the core crates build without any of them. Each connector is a unit struct or another value that can live in a static. A connector that needs shared state, such as an HTTP client, can create it per call or keep it in a `OnceLock`.
+`mfleet_connectors::load` and `list` parse connector files against `BUILTINS`. The binary and the rest of the core never name a connector. A connector's extra dependencies, such as Gmail's HTTP and OAuth libraries later, go in `crates/mfleet-connectors/Cargo.toml`.
 
-### Folder and crate layout
+Each connector is a unit struct or another value that can live in a static. A connector that needs shared state, such as an HTTP client, can create it per call or keep it in a `OnceLock`.
 
-Built-in connectors live in `crates/connectors/<name>/`, one crate each, named `mfleet-connector-<name>`. This is the one place where the folder name differs from the package name, an exception to [ADR 0001](0001-cargo-workspace-layout.md): the folder groups the connectors, and the `mfleet-connector-` prefix keeps package names unique in the flat Cargo namespace. The workspace members are `crates/mfleet*`, because `crates/*` would also match the `connectors` folder, which is not a crate. Each connector joins the workspace as a path dependency of the binary, as Cargo does for path dependencies inside the workspace. A `crates/connectors/*` member glob would fail the build once the last connector is removed, because a glob that matches nothing is an error.
-
-A connector crate depends on `mfleet-connectors` and the libraries it needs, never on the binary. The binary depends on each connector with a path dependency in its own `Cargo.toml`, not through `[workspace.dependencies]`: only the binary uses a connector, and one line is easier to remove than two.
+An earlier draft gave each connector its own crate under `crates/connectors/`. The owner chose modules instead. Modules mean fewer crates and no change to the `crates/*` workspace layout from [ADR 0001](0001-cargo-workspace-layout.md), and the removal rule is the same.
 
 ### Connector file
 
@@ -74,11 +74,11 @@ connectors:
       client_secret: ...
 ```
 
-A connector declares the keys it needs in `secret_keys`. When a command uses the connector, mfleet reads `connectors.builtin.<name>.<key>` for each declared key through the same `Secrets` value as `${secret:...}` references, and the connector gets only those values through `Context::secret`. It never sees the rest of the file. A connector that declares no keys never decrypts the file. sops still runs at most once per command, and the values join the redaction list, so they are replaced with `[redacted]` in tool results and errors.
+A connector declares the keys it needs in `secret_keys`. When a command uses the connector, mfleet reads `connectors.builtin.<name>.<key>` for each declared key, through the same `Secrets` value as `${secret:...}` references. The connector gets only those values, through `Context::secret`, and never sees the rest of the file. A connector that declares no keys never decrypts the file. sops still runs at most once per command, and the values join the redaction list, so they are replaced with `[redacted]` in tool lists, results and errors.
 
-A missing key or a failed decryption fails that connector alone with a config error (exit 3). The message names the declared keys and the command that edits the file. In search, the failure is a `config` problem for that connector, and other connectors are still searched.
+A missing key or a failed decryption fails that connector alone with a config error (exit 3). The message names the connector's keys and the command that edits the file. In search, the failure is a `config` problem for that connector, and the other connectors are still searched.
 
-We considered handing each connector its decrypted `connectors.builtin.<name>` subtree. Declared keys are simpler: the framework can name the missing keys in the error, a connector cannot read a key by accident, and nothing new is needed in `mfleet-secrets`.
+We considered handing each connector its decrypted `connectors.builtin.<name>` subtree. Declared keys are simpler: the framework can name the missing keys in the error, a connector cannot read a key by accident, and `mfleet-secrets` needs nothing new.
 
 The owner briefly considered app-level credentials embedded in the binary from an encrypted file at the repository root, and decided against it. Letting the user's file override such credentials is a possible follow-up.
 
@@ -95,33 +95,29 @@ The MCP `TokenStore` is not reused. It is built around a protected MCP resource 
 | Feature | Built-in behavior |
 |---|---|
 | `list_tools`, `call_tool` | Same 15-second discovery and 120-second tool timeouts. Errors are prefixed with `could not list built-in tools` or `built-in tool call failed`. |
-| Redaction | Declared secret values and a supplied `--access-token` are redacted from results and errors. |
-| Search cache | Keyed on the built-in name. The tools are compiled in, so a new binary's tool list shows after a day, or at once with `search --refresh`, `show` or `call --help`. |
+| Redaction | Declared secret values and a supplied `--access-token` are redacted from tool lists, results and errors. |
+| Search | Lists the tools on every search and never caches them. They come from the binary and cost nothing to list, so a cached copy could only be out of date. `show` and `call --help` write no cache entry either. |
 | Access tokens | `require_access_token` gates `call` before anything runs. `connector access` mints grants from `list_tools` and `readOnlyHint`. |
 | `show` | Prints `Type: builtin` and `Built-in: <name>`. Reachability is always `yes`. |
 | `login`, `logout` | Config error: the connector does not use OAuth. |
 
 ### Adding and removing a connector
 
-To add one:
+To add one, create `src/builtin/<name>.rs` in `mfleet-connectors` with a type that implements `Builtin`, then add its `mod` line and its `BUILTINS` entry in `src/builtin.rs`. To remove one, delete the module, the `mod` line, the `BUILTINS` entry, its tests and any dependency only it used.
 
-1. Create `crates/connectors/<name>/` with a `Cargo.toml` for `mfleet-connector-<name>` and a `src/lib.rs` that implements `Builtin`.
-2. Add `mfleet-connector-<name> = { path = "../connectors/<name>" }` to `crates/mfleet/Cargo.toml`.
-3. Add `&mfleet_connector_<name>::<Type>` to `BUILTINS` in `crates/mfleet/src/builtins.rs`.
+### The example and test connectors
 
-To remove one, delete its folder, its dependency line and its registry entry, along with any tests that use it. Cargo updates `Cargo.lock` on the next build.
+`builtin/example.rs` (`builtin: example`) has an `echo` tool and a read-only `now` tool. It is registered in release builds too: the binary's integration tests run the compiled binary, which does not link dev-dependencies, and a Cargo feature would be off in `cargo test --workspace`. It reads no secrets, writes no state and contacts nothing. It can be removed as above once a real connector covers the framework in tests.
 
-### The example connector
-
-`crates/connectors/example` (`builtin: example`) has an `echo` tool and a read-only `now` tool. It is registered in release builds too. Test-only registration was not clean: the binary's integration tests run the compiled binary, which does not link dev-dependencies, and a Cargo feature would be off in `cargo test --workspace`. The example reads no secrets, writes no state and contacts nothing. It can be removed as above once a real connector covers the framework in tests.
+`builtin/test_secrets.rs` (`builtin: test-secrets`) needs the secret `token` and quotes it back, so the integration tests can check the secrets path through the binary with a real sops file. It is registered only when `debug_assertions` is on, which is the profile the tests use, so release builds do not include it. Tests that need it skip under `--release`.
 
 ## Consequences
 
-The core change is small: one `Transport` and `Endpoint` variant, one parsing branch, and a second backend inside `McpClient`. Search, access and output need no changes. Every built-in connector ships in every binary, so binary size grows with each one. Built-in connectors cannot be added without rebuilding mfleet, which is the point: their code is reviewed in this repository.
+The core change is small: one `Transport` and `Endpoint` variant, one parsing branch, a second backend inside `McpClient`, and a cache skip in search. Every built-in connector ships in every binary, and its dependencies are compiled into `mfleet-connectors`, so the binary grows with each one. Built-in connectors cannot be added without rebuilding mfleet, which is the point: their code is reviewed in this repository.
 
 ## Alternatives considered
 
-- **rmcp server types over an in-memory transport.** Each connector would implement rmcp's `ServerHandler`, and mfleet would talk to it through a duplex pipe with the existing client. This reuses the client path exactly, but every connector would need rmcp's server side and its macros, every call would go through JSON-RPC serialization in the same process, and ADR 0001 keeps MCP server libraries out of domain code. The trait reuses rmcp's model types, which is where the uniformity comes from.
-- **A connector-owned name in the core.** A list of known names in `mfleet-connectors` would make the core depend on each connector. The binary owns the list instead.
-- **Workspace dependencies for connectors.** This would match the other crates, but removal would touch the root `Cargo.toml` too.
+- **rmcp server types over an in-memory transport.** Each connector would implement rmcp's `ServerHandler`, and mfleet would talk to it through a duplex pipe with the existing client. This reuses the client path exactly, but every connector would need rmcp's server side and its macros, every call would be serialized to JSON-RPC within one process, and ADR 0001 keeps MCP server libraries out of domain crates. The trait reuses rmcp's model types, which is where the uniformity comes from.
+- **One crate per connector.** This gives each connector its own dependency list, but it adds a crate and a folder outside the `crates/*` layout for each one. The owner chose modules.
+- **A registry in the binary.** This would keep connector code out of the core crate's registry, but the core already owns the trait and connector parsing, and a list in the binary would add a parameter to every load call.
 - **Cargo features per connector.** These would allow builds without a connector, but tests and the default build would need feature flags. Add them if binary size becomes a problem.

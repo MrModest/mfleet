@@ -9,8 +9,6 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 mfleet-config.workspace = true
-# Built-in connectors, one line each. See docs/adr/0002-built-in-connectors.md.
-mfleet-connector-example = { path = "../connectors/example" }
 mfleet-connectors.workspace = true
 mfleet-secrets.workspace = true
 regex.workspace = true

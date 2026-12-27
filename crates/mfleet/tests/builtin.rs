@@ -1,9 +1,9 @@
-//! The example built-in connector, run through the CLI like any connector.
-//! No secrets file exists in these tests: a built-in connector that declares
-//! no secret keys must never need one.
+//! Built-in connectors, run through the CLI like any connector. Only the
+//! secrets tests write a secrets file: a built-in connector that declares no
+//! secret keys must never need one.
 
 use std::{
-    fs,
+    fs, io,
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -25,7 +25,9 @@ fn configure(command: &mut Command, config: &Path) {
     command
         .env("MFLEET_CONFIG_DIR", config)
         .env("MFLEET_CACHE_DIR", config.join("cache"))
-        .env("MFLEET_STATE_DIR", config.join("state"));
+        .env("MFLEET_STATE_DIR", config.join("state"))
+        .env("SOPS_AGE_KEY_FILE", config.join("age.key"))
+        .env_remove("SOPS_AGE_KEY");
 }
 
 fn run(config: &TempDir, args: &[&str], code: i32) -> Output {
@@ -98,7 +100,7 @@ fn lists_shows_and_calls_a_builtin_connector() {
 }
 
 #[test]
-fn search_finds_and_caches_builtin_tools() {
+fn search_finds_builtin_tools_without_caching_them() {
     let config = config_with(EXAMPLE);
     let search = run(&config, &["search", "unix time", "--json"], 0);
     let report: Value = serde_json::from_slice(&search.stdout).unwrap();
@@ -113,9 +115,9 @@ fn search_finds_and_caches_builtin_tools() {
             "problems": [],
         })
     );
-    let cache = config.path().join("cache/connector-tools-v1/ex.json");
-    let cached: Value = serde_json::from_slice(&fs::read(cache).unwrap()).unwrap();
-    assert_eq!(cached["tools"][0]["name"], "echo");
+    // The list comes from the binary, so a cached copy could only be stale.
+    run(&config, &["show", "ex"], 0);
+    assert!(!config.path().join("cache").exists());
 }
 
 #[test]
@@ -123,7 +125,11 @@ fn invalid_builtin_files_are_config_errors() {
     for (yaml, expected) in [
         (
             "type: builtin\nbuiltin: gmail\n",
-            "unknown built-in connector \"gmail\"; available: example",
+            if cfg!(debug_assertions) {
+                "unknown built-in connector \"gmail\"; available: example, test-secrets"
+            } else {
+                "unknown built-in connector \"gmail\"; available: example"
+            },
         ),
         (
             "type: builtin\nbuiltin: example\nurl: https://example.com\n",
@@ -231,4 +237,105 @@ fn access_tokens_gate_builtin_tool_calls_by_read_only_hint() {
         "{}",
         stderr(&echo)
     );
+}
+
+const TOKEN: &str = "builtin-token-7c1d";
+
+/// Encrypts `yaml` into the config's secrets file with a throwaway age key.
+/// Returns false, so the caller can skip, when sops or age-keygen is missing.
+fn write_secrets(config: &TempDir, yaml: &str) -> bool {
+    let key = config.path().join("age.key");
+    let keygen = match Command::new("age-keygen").arg("-o").arg(&key).output() {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipping: age-keygen is not on PATH");
+            return false;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert!(keygen.status.success(), "{keygen:?}");
+    let stderr = String::from_utf8(keygen.stderr).unwrap();
+    let public = stderr.split("Public key: ").nth(1).unwrap().trim();
+
+    let path = config.path().join("secrets.sops.yml");
+    fs::write(&path, yaml).unwrap();
+    let sops = match Command::new("sops")
+        .args(["--encrypt", "--in-place", "--age", public])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipping: sops is not on PATH");
+            return false;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert!(sops.status.success(), "{sops:?}");
+    true
+}
+
+/// `test-secrets` needs `token`. It exists only in debug builds, and tests
+/// share the binary's profile.
+const TEST_SECRETS: &str = "type: builtin\nbuiltin: test-secrets\n";
+
+fn test_secrets_available() -> bool {
+    if !cfg!(debug_assertions) {
+        eprintln!("skipping: test-secrets exists only in debug builds");
+    }
+    cfg!(debug_assertions)
+}
+
+#[test]
+fn a_missing_builtin_secret_fails_only_that_connector() {
+    if !test_secrets_available() {
+        return;
+    }
+    let config = config_with(TEST_SECRETS);
+    fs::write(config.path().join("connectors/other.yml"), EXAMPLE).unwrap();
+    // A token outside the connector's namespace must not be used.
+    let secrets =
+        format!("token: {TOKEN}\nconnectors:\n  builtin:\n    test-secrets:\n      other: x\n");
+    if !write_secrets(&config, &secrets) {
+        return;
+    }
+    let call = run(&config, &["call", "ex", "reveal", "{}"], 3);
+    let expected = format!(
+        "error: built-in connector \"test-secrets\" needs token under connectors.builtin.test-secrets in the secrets file; add them with `sops <config dir>/secrets.sops.yml`: secret \"connectors.builtin.test-secrets.token\" not found in {}\n",
+        config.path().join("secrets.sops.yml").display()
+    );
+    assert_eq!(stderr(&call), expected);
+
+    let search = run(&config, &["search", "unix time", "--json"], 0);
+    let report: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(report["results"][0]["connector"], "other");
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{report}");
+    assert_eq!(problems[0]["connector"], "ex");
+    assert_eq!(problems[0]["kind"], "config");
+    assert!(
+        problems[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("needs token under connectors.builtin.test-secrets"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_builtin_secret_reaches_its_connector_and_is_redacted() {
+    if !test_secrets_available() {
+        return;
+    }
+    let config = config_with(TEST_SECRETS);
+    let secrets = format!("connectors:\n  builtin:\n    test-secrets:\n      token: {TOKEN}\n");
+    if !write_secrets(&config, &secrets) {
+        return;
+    }
+    let show = run(&config, &["show", "ex"], 0);
+    assert!(stdout(&show).contains("  reveal  Quote the secret token back.\n"));
+    let call = run(&config, &["call", "ex", "reveal", "{}"], 0);
+    assert_eq!(stdout(&call), "token is [redacted]\n");
+    let json = run(&config, &["call", "ex", "reveal", "{}", "--json"], 0);
+    assert!(!stdout(&json).contains(TOKEN), "{}", stdout(&json));
 }

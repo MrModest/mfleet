@@ -295,7 +295,7 @@ fn load_rejects_multi_component_and_absolute_names() {
 
     for name in ["../x", "sub/x", "sub/../../x", outside.to_str().unwrap()] {
         assert!(
-            mfleet_connectors::load(config.path(), name, &[])
+            mfleet_connectors::load(config.path(), name)
                 .unwrap()
                 .is_none(),
             "loaded connector {name:?}"

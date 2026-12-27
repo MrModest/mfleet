@@ -1,4 +1,3 @@
-mod builtins;
 mod cmd;
 
 use std::{

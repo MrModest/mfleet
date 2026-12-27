@@ -31,7 +31,6 @@ use tokio::{
 };
 
 use super::{CliResult, Failure, ResultExt};
-use crate::builtins::BUILTINS;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -125,7 +124,7 @@ pub enum MetadataField {
 pub fn run(command: Command) -> CliResult<ExitCode> {
     match command {
         Command::List => {
-            let names = mfleet_connectors::list(&config_dir()?, BUILTINS).code(Failure::Config)?;
+            let names = mfleet_connectors::list(&config_dir()?).code(Failure::Config)?;
             let mut stdout = io::stdout().lock();
             for name in names {
                 writeln!(stdout, "{name}").code(Failure::Operation)?;
@@ -319,15 +318,13 @@ fn connector_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Erro
 fn load(name: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
     let connector = read_connector(&config_dir, name)?;
-    // Decrypts the secrets file only if the connector needs a secret.
+    // Decrypts the secrets file only if the connector references a secret.
     let secrets = Secrets::from_config_dir(&config_dir);
     resolve_target(&config_dir, &secrets, name, connector)
 }
 
 fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
-    if let Some(connector) =
-        mfleet_connectors::load(config_dir, name, BUILTINS).code(Failure::Config)?
-    {
+    if let Some(connector) = mfleet_connectors::load(config_dir, name).code(Failure::Config)? {
         return Ok(connector);
     }
     let directory = config_dir.join("connectors");
@@ -344,7 +341,7 @@ fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
 }
 
 fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Option<Target>> {
-    mfleet_connectors::load(config_dir, name, BUILTINS)
+    mfleet_connectors::load(config_dir, name)
         .code(Failure::Config)?
         .map(|connector| resolve_target(config_dir, secrets, name, connector))
         .transpose()
@@ -368,7 +365,7 @@ fn resolve_target(
         }
         _ => None,
     };
-    let cache = mfleet_config::cache_dir().map(|dir| ToolCache::new(&dir, name, &endpoint));
+    let cache = mfleet_config::cache_dir().and_then(|dir| ToolCache::new(&dir, name, &endpoint));
     Ok(Target {
         name: name.to_owned(),
         path,
@@ -408,6 +405,10 @@ impl Target {
 
     fn is_stdio(&self) -> bool {
         matches!(self.endpoint, Endpoint::Stdio(_))
+    }
+
+    fn is_builtin(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Builtin(_))
     }
 
     fn cache_tools(&self, tools: &[Tool]) {

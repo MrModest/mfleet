@@ -10,7 +10,7 @@ Architecture decisions live in `docs/adr/`. Read them before changing the crate 
 
 ## Built-in connectors
 
-Built-in connectors live in `crates/connectors/<name>/`, one crate each. Read `docs/adr/0002-built-in-connectors.md` before adding, changing, or removing one.
+Built-in connectors are modules in `crates/mfleet-connectors/src/builtin/`, one per connector. Read `docs/adr/0002-built-in-connectors.md` before adding, changing, or removing one.
 
 ## CLI conventions
 

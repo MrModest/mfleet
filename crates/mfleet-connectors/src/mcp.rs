@@ -304,9 +304,18 @@ impl McpClient {
         let service = match &self.service {
             Service::Mcp(service) => service,
             Service::Builtin(connector, context) => {
+                // Like an MCP server, refuse a tool the connector does not list.
+                let call = async {
+                    let tools = connector.list_tools(context).await?;
+                    anyhow::ensure!(
+                        tools.iter().any(|tool| tool.name == name),
+                        "unknown tool {name:?}"
+                    );
+                    connector.call_tool(context, &name, args).await
+                };
                 let result = self
                     .builtin_request(
-                        connector.call_tool(context, &name, args),
+                        call,
                         TOOL_TIMEOUT,
                         "built-in tool call failed",
                         "timed out waiting for the built-in tool",
@@ -558,7 +567,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::builtin::tests::{Plain, Probe};
+    use crate::builtin::tests::{Broken, Plain, Probe};
 
     fn redactor() -> Redactor {
         Redactor::new(&["tok".into(), "tok%2Fen".into(), String::new()])
@@ -638,18 +647,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_replies_and_errors_are_redacted() {
+    async fn builtin_tool_lists_and_replies_are_redacted() {
+        let tools = client_tools(&builtin(&Probe)).await.unwrap();
+        assert_eq!(tools[0].description.as_deref(), Some("Knows [redacted]."));
         let client = McpClient::connect_builtin(&builtin(&Probe), None);
-        let result = client.call_tool("any".into(), JsonObject::new()).await;
+        let result = client.call_tool("reveal".into(), JsonObject::new()).await;
         let result = client.finish(result).await.unwrap();
         assert_eq!(
             serde_json::to_value(&result).unwrap()["content"][0]["text"],
             "token is [redacted]"
-        );
-        let error = client_tools(&builtin(&Probe)).await.unwrap_err();
-        assert_eq!(
-            format!("{error:#}"),
-            "could not list built-in tools: listing failed for [redacted]"
         );
     }
 
@@ -659,9 +665,22 @@ mod tests {
         client.finish(tools).await
     }
 
-    async fn call_error(endpoint: &BuiltinEndpoint) -> String {
+    #[tokio::test]
+    async fn builtin_tool_list_failures_name_the_step() {
+        let error = client_tools(&builtin(&Broken)).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "could not list built-in tools: the tool list is broken"
+        );
+        assert_eq!(
+            call_error(&builtin(&Broken), "any").await,
+            "built-in tool call failed: the tool list is broken"
+        );
+    }
+
+    async fn call_error(endpoint: &BuiltinEndpoint, tool: &str) -> String {
         let client = McpClient::connect_builtin(endpoint, None);
-        let result = client.call_tool("noop".into(), JsonObject::new()).await;
+        let result = client.call_tool(tool.into(), JsonObject::new()).await;
         format!("{:#}", client.finish(result).await.unwrap_err())
     }
 
@@ -671,8 +690,12 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "noop");
         assert_eq!(
-            call_error(&builtin(&Plain)).await,
+            call_error(&builtin(&Plain), "noop").await,
             "built-in tool call failed: plain has no tools"
+        );
+        assert_eq!(
+            call_error(&builtin(&Plain), "missing").await,
+            "built-in tool call failed: unknown tool \"missing\""
         );
         // A secret added later, such as an access token, is redacted too.
         let mut endpoint = crate::Endpoint::Builtin(builtin(&Plain));
@@ -681,7 +704,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            call_error(&endpoint).await,
+            call_error(&endpoint, "noop").await,
             "built-in tool call failed: plain has [redacted]"
         );
     }

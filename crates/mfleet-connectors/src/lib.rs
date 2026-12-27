@@ -331,13 +331,8 @@ enum ConnectorType {
     Builtin,
 }
 
-/// Loads the named connector, returning None when it is absent. `builtins` is
-/// the binary's registry of built-in connectors.
-pub fn load(
-    config_dir: &Path,
-    name: &str,
-    builtins: &[&'static dyn Builtin],
-) -> Result<Option<Connector>> {
+/// Loads the named connector, returning None when it is absent.
+pub fn load(config_dir: &Path, name: &str) -> Result<Option<Connector>> {
     let filename = format!("{name}.yml");
     let mut components = Path::new(&filename).components();
     if name.is_empty()
@@ -355,16 +350,16 @@ pub fn load(
                 .with_context(|| format!("reading connector {name:?} ({})", path.display()));
         }
     };
-    parse(path, &data, builtins).map(Some)
+    parse(path, &data, builtin::BUILTINS).map(Some)
 }
 
 /// Lists and validates all configured connectors without contacting their servers.
 /// Returns an error before yielding any names if a connector file cannot be loaded.
-pub fn list(config_dir: &Path, builtins: &[&'static dyn Builtin]) -> Result<Vec<String>> {
+pub fn list(config_dir: &Path) -> Result<Vec<String>> {
     let directory = config_dir.join("connectors");
     let names = list_names(&directory)?;
     for name in &names {
-        load(config_dir, name, builtins)?
+        load(config_dir, name)?
             .with_context(|| format!("connector {name:?} not found in {}", directory.display()))?;
     }
     Ok(names)

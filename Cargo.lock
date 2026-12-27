@@ -1026,7 +1026,6 @@ dependencies = [
  "chrono",
  "clap",
  "mfleet-config",
- "mfleet-connector-example",
  "mfleet-connectors",
  "mfleet-secrets",
  "regex",
@@ -1042,15 +1041,6 @@ dependencies = [
 [[package]]
 name = "mfleet-config"
 version = "0.1.0"
-
-[[package]]
-name = "mfleet-connector-example"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "mfleet-connectors",
- "serde_json",
-]
 
 [[package]]
 name = "mfleet-connectors"
