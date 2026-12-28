@@ -151,7 +151,8 @@ impl McpClient {
                 let error = match error {
                     ClientInitializeError::TransportError { error, .. } => {
                         let status = rejected_status(&error);
-                        let cause = anyhow!(transport_cause(&error));
+                        let cause = insufficient_scope(&error)
+                            .unwrap_or_else(|| anyhow!(transport_cause(&error)));
                         let error = failed(with_credentials_hint(status, oauth, cause));
                         mark_unavailable(error, status.is_none())
                     }
@@ -387,7 +388,15 @@ impl McpClient {
             _ => None,
         };
         let unavailable = kind.service_unavailable(&error, status);
-        let error = with_credentials_hint(status, self.oauth, error.into());
+        let scope_error = match &error {
+            ServiceError::TransportSend(error) => insufficient_scope(error),
+            _ => None,
+        };
+        let error = with_credentials_hint(
+            status,
+            self.oauth,
+            scope_error.unwrap_or_else(|| error.into()),
+        );
         let error = self.redactor.error(error.context(context));
         mark_unavailable(error, unavailable)
     }
@@ -441,6 +450,13 @@ fn transport_cause(error: &DynamicTransportError) -> String {
 /// Replaces a transport error for HTTP 401 or 403 with a hint about the token.
 /// For an OAuth connector a 401 means the user has to log in again.
 fn with_credentials_hint(status: Option<u16>, oauth: bool, error: anyhow::Error) -> anyhow::Error {
+    if let Some(scope) = error.downcast_ref::<InsufficientScope>() {
+        return InsufficientScope {
+            scopes: scope.scopes.clone(),
+            oauth,
+        }
+        .into();
+    }
     match status {
         Some(401) if oauth => LoginRequired.into(),
         // The transport error only repeats the status with rmcp type names.
@@ -450,6 +466,52 @@ fn with_credentials_hint(status: Option<u16>, oauth: bool, error: anyhow::Error)
         ),
         None => error,
     }
+}
+
+/// The server rejected a login because it lacks a required scope.
+#[derive(Debug)]
+pub struct InsufficientScope {
+    pub scopes: Option<String>,
+    pub oauth: bool,
+}
+
+impl fmt::Display for InsufficientScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the login does not grant the access this tool needs (HTTP 403, insufficient_scope)",
+        )?;
+        if let Some(scopes) = &self.scopes {
+            write!(f, "\n  The server accepts any of these scopes: {scopes}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InsufficientScope {}
+
+fn insufficient_scope(error: &DynamicTransportError) -> Option<anyhow::Error> {
+    let StreamableHttpError::InsufficientScope(challenge) = error
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()?
+    else {
+        return None;
+    };
+    let scopes = challenge
+        .www_authenticate_header
+        .split(',')
+        .find_map(|part| {
+            part.trim()
+                .strip_prefix("scope=\"")?
+                .split_once('"')
+                .map(|(value, _)| value.to_owned())
+        });
+    Some(
+        InsufficientScope {
+            scopes,
+            oauth: false,
+        }
+        .into(),
+    )
 }
 
 /// Returns 401 or 403 when the server refused the request's credentials.
@@ -607,6 +669,23 @@ mod tests {
         assert_eq!(redactor().text("nothing here"), None);
         // An empty secret would match everywhere; it is ignored.
         assert_eq!(redactor().text(""), None);
+    }
+
+    #[test]
+    fn insufficient_scope_message_includes_scopes_when_present() {
+        let error = InsufficientScope {
+            scopes: Some("read write".into()),
+            oauth: true,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the login does not grant the access this tool needs (HTTP 403, insufficient_scope)\n  The server accepts any of these scopes: read write"
+        );
+        let error = InsufficientScope {
+            scopes: None,
+            oauth: false,
+        };
+        assert!(!error.to_string().contains("The server accepts"));
     }
 
     #[test]

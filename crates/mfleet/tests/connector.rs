@@ -1034,7 +1034,6 @@ async fn other_401_and_403_answers_get_the_credentials_hint() {
     for (headers, status) in [
         ("", "401"),
         ("headers:\n  Authorization: Bearer forbidden\n", "403"),
-        ("headers:\n  Authorization: Bearer narrow\n", "403"),
     ] {
         let config = serve_with_auth().await;
         add_to_connector(&config, headers);
@@ -2445,5 +2444,23 @@ async fn list_reports_unknown_builtin() {
     assert!(
         stdout.contains("Check: mfleet connector show broken"),
         "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn insufficient_scope_exits_five_with_scope_hint() {
+    let config = serve_with_auth().await;
+    add_to_connector(&config, "headers:\n  Authorization: Bearer narrow\n");
+    let output = run_without_sops(&config, &["call", "test", "echo", PAYLOAD], 5).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "the login does not grant the access this tool needs (HTTP 403, insufficient_scope)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("The server accepts any of these scopes: repo"),
+        "{stderr}"
     );
 }
