@@ -326,7 +326,16 @@ fn state_dir() -> Result<PathBuf> {
 
 /// Maps connector errors to exit codes and adds the login hint when needed.
 fn connector_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Error) {
-    if error.downcast_ref::<LoginRequired>().is_some() {
+    if let Some(scope) = error.downcast_ref::<mfleet_connectors::mcp::InsufficientScope>() {
+        let hint = if scope.oauth {
+            format!(
+                "\n  Check: auth.oauth.scopes in the connector file, then run: mfleet connector login {name}"
+            )
+        } else {
+            String::new()
+        };
+        (Failure::Authorization, anyhow!("{error:#}{hint}"))
+    } else if error.downcast_ref::<LoginRequired>().is_some() {
         (
             Failure::Authorization,
             anyhow!("connector {name:?} needs authorization\n  run: mfleet connector login {name}"),
