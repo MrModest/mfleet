@@ -2,9 +2,9 @@ use std::{cmp::Reverse, error::Error as _, fmt, future::Future, path::Path, time
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::{
-    RoleClient, ServiceError, ServiceExt,
-    model::CallToolRequestParams,
-    service::{ClientInitializeError, RunningService},
+    ClientServiceExt, RoleClient, ServiceError,
+    model::{CallToolRequestParams, ProtocolVersion},
+    service::{ClientInitializeError, ClientLifecycleMode, RunningService},
     transport::{
         DynamicTransportError, StreamableHttpClientTransport,
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
@@ -29,6 +29,14 @@ pub use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnota
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+
+// The default serve sends initialize with a version that has no initialize method.
+fn client_lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::LATEST],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
 
 /// A lost or unavailable MCP transport. The message is already redacted.
 #[derive(Debug)]
@@ -142,9 +150,12 @@ impl McpClient {
                 .error(error)
                 .context(format!("could not connect to {place}"))
         };
-        let service = match timeout(DISCOVERY_TIMEOUT, ().serve(transport))
-            .await
-            .map_err(|_| mark_unavailable(failed(anyhow!("timed out")), true))?
+        let service = match timeout(
+            DISCOVERY_TIMEOUT,
+            ().serve_with_lifecycle(transport, client_lifecycle()),
+        )
+        .await
+        .map_err(|_| mark_unavailable(failed(anyhow!("timed out")), true))?
         {
             Ok(service) => service,
             Err(error) => {
@@ -200,7 +211,7 @@ impl McpClient {
         let service = wait_for_reply(
             Some(&requests),
             DISCOVERY_TIMEOUT,
-            ().serve(transport),
+            ().serve_with_lifecycle(transport, client_lifecycle()),
             "timed out initializing MCP",
         )
         .await
@@ -633,6 +644,23 @@ mod tests {
 
     use super::*;
     use crate::builtin::tests::{Broken, Hangs, Plain, Probe};
+
+    #[test]
+    fn lifecycle_offers_latest_with_initialize_fallback() {
+        match client_lifecycle() {
+            ClientLifecycleMode::Auto {
+                preferred_versions,
+                legacy_version,
+            } => {
+                assert_eq!(preferred_versions, vec![ProtocolVersion::LATEST]);
+                assert_eq!(
+                    legacy_version,
+                    Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+                );
+            }
+            _ => panic!("expected automatic lifecycle negotiation"),
+        }
+    }
 
     fn redactor() -> Redactor {
         Redactor::new(&["tok".into(), "tok%2Fen".into(), String::new()])
