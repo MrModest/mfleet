@@ -105,6 +105,7 @@ struct AuthState {
     advertise_s256: bool,
     /// The `resource` the protected resource metadata names, if not the MCP URL.
     resource: Option<String>,
+    reject_tool_call_scope: bool,
 }
 
 type Shared = Arc<Mutex<AuthState>>;
@@ -139,6 +140,7 @@ async fn serve(connector_auth: &str) -> Fixture {
         codes_seen: Vec::new(),
         advertise_s256: true,
         resource: None,
+        reject_tool_call_scope: false,
     }));
 
     let service = StreamableHttpService::new(
@@ -177,7 +179,7 @@ async fn serve(connector_auth: &str) -> Fixture {
 }
 
 async fn require_token(State(auth): State<Shared>, request: Request, next: Next) -> Response {
-    let (accepted, base) = {
+    let (accepted, base, reject_tool_call_scope) = {
         let auth = auth.lock().unwrap();
         let token = request
             .headers()
@@ -186,9 +188,25 @@ async fn require_token(State(auth): State<Shared>, request: Request, next: Next)
         (
             token.is_some_and(|token| auth.access.contains(token)),
             auth.base.clone(),
+            auth.reject_tool_call_scope,
         )
     };
     match accepted {
+        true if reject_tool_call_scope => {
+            let (parts, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            if String::from_utf8_lossy(&body).contains("\"tools/call\"") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(
+                        "www-authenticate",
+                        r#"Bearer error="insufficient_scope", scope="a b""#,
+                    )],
+                )
+                    .into_response();
+            }
+            next.run(Request::from_parts(parts, body.into())).await
+        }
         true => next.run(request).await,
         false => (
             StatusCode::UNAUTHORIZED,
@@ -478,6 +496,35 @@ async fn login(fixture: &Fixture, code: i32) -> Output {
 }
 
 const PAYLOAD: &str = r#"{"message":"hi"}"#;
+
+#[tokio::test]
+async fn insufficient_scope_on_tool_call_exits_five() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    login(&fixture, 0).await;
+    fixture.with(|auth| auth.reject_tool_call_scope = true);
+
+    let output = run(&fixture, &["call", "test", "echo", PAYLOAD], 5).await;
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(
+            "the login does not grant the access this tool needs (HTTP 403, insufficient_scope)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("The server accepts any of these scopes: a b"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Check: auth.oauth.scopes in the connector file, then run: mfleet connector login test"
+        ),
+        "{stderr}"
+    );
+}
 
 #[tokio::test]
 async fn login_then_calls_refresh_and_store_rotated_tokens() {
