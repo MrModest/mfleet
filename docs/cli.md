@@ -206,7 +206,12 @@ auth:
   oauth:
     client_id: my-client
     client_secret: ${secret:notion.client_secret}
+    scopes:
+      - read
+      - write
 ```
+
+The optional `scopes` list replaces the scopes selected from the challenge or protected resource metadata. Each scope must be a nonempty literal string, and the list cannot be empty. Changing scopes does not invalidate a stored login: run `mfleet connector logout <name>` and then `mfleet connector login <name>` to apply the new scopes.
 
 `mfleet connector login <name>` prints the authorization URL and opens it with `$BROWSER`, or with `xdg-open` (`open` on macOS) when `BROWSER` is unset. The authorization server redirects the browser to `http://127.0.0.1:<random port>/callback`, where mfleet receives the code and exchanges it for tokens, using PKCE. On a host without a browser, open the URL on another machine and paste the address the browser ends up on into the terminal. A redirect counts only when it is that callback address with this login's `state`, and with the expected issuer if it names one; anything else, including a refusal that fails these checks, is ignored. mfleet uses the first redirect that counts and gives up after 5 minutes. A refusal or a timeout exits 5 with the `run: mfleet connector login <name>` hint. `mfleet connector logout <name>` deletes the connector's tokens.
 

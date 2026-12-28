@@ -379,6 +379,14 @@ async fn refresh(endpoint: &HttpEndpoint, store: &TokenStore, entry: Entry) -> R
             OAuthClientConfig::new(client_id, endpoint.url.as_str()).with_client_secret(secret),
         )?;
     }
+    if let Some(scopes) = &endpoint
+        .config
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.scopes.as_ref())
+    {
+        manager.set_refresh_scopes(scopes.iter().cloned());
+    }
     match manager.refresh_token().await {
         Ok(_) => {}
         Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
@@ -496,6 +504,14 @@ impl Login {
         let mut request = AuthorizationRequest::new(redirect_uri.as_str())
             .with_client_name("mfleet")
             .with_initial_scope_selection();
+        if let Some(scopes) = endpoint
+            .config
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.scopes.as_ref())
+        {
+            request = request.with_scopes(scopes.iter().cloned());
+        }
         if let Some(client) = &endpoint.oauth
             && let Some(client_id) = &client.client_id
         {
