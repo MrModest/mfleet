@@ -8,7 +8,10 @@ Accepted, 2026-12-29.
 
 A connector needs its credentials on the host that runs it. That is a problem for a sandbox or a small VM where an agent works: every secret and OAuth login copied there can be read by the agent, and refresh tokens that the server rotates cannot be shared between hosts. The owner wants one host to hold the connectors and their credentials, and other hosts to use them with the same commands.
 
-The same server may later offer more of mfleet than connectors, and a local daemon with the same API may follow. Neither is part of this decision, but the design should not have to be undone for them.
+For now the gateway is a proxy for connectors. Two later steps are planned but not designed, and neither is part of this decision:
+
+- The gateway may offer other shared things, such as a skills registry: skills would be declared once on the gateway, and hosts would list the ones they use and fetch them from it.
+- A local daemon would hold its host's state and talk to the CLI over a Unix socket. It has a different purpose from the gateway and will most likely have a different API.
 
 ## Decision
 
@@ -66,6 +69,7 @@ Tool lists, results and errors are redacted on the gateway before they are sent.
 - A client host needs one secret, the gateway token, instead of one for each connector. Anyone with that token and an allowed address can use every connector on the gateway that does not require an access token.
 - Stdio connectors run on the gateway host, with its files and its working directory.
 - `login`, `logout` and `access` still have to be run on the gateway host. Forwarding a login will need state that outlives one request, which the server's shared state can hold.
+- The CLI contacts the gateway directly for now. Once the daemon exists, the CLI will talk only to the daemon, and only the daemon will talk to the gateway. The gateway's routes do not depend on which of them is the client.
 - The gateway cannot use connectors from another gateway. This rules out loops and keeps it clear where a credential is.
 - The gateway decrypts secrets for every request that needs them. That costs one sops run per request and means that an edited secret applies at once.
 - The binary now links axum and an HTTP client for the gateway in every build.
@@ -76,5 +80,5 @@ Tool lists, results and errors are redacted on the gateway before they are sent.
 - **gRPC.** It would add code generation and HTTP/2 requirements for proxies, and MCP results are JSON already.
 - **MCP endpoints.** The gateway could offer each connector as an MCP server. MCP has no place for login state, metadata, access tokens or typed errors, so `show`, `search` and exit codes would behave differently for these connectors, and later areas such as skills would need a second protocol.
 - **Admin tokens.** Only some client tokens would have been able to run `access`, `login` and `logout`. The owner wants to log in from any host, and approval of `access` will come from the owner directly in a later change, so there is no need for two kinds of token.
-- **A daemon now.** The owner wants a local daemon as a later step with its own design. It would offer the same API on a Unix socket, possibly under a separate user so that agents cannot read the credentials. The operations and the routes can be used for it.
+- **A daemon now.** The owner plans a local daemon as a later step. It serves a different purpose from the gateway, so it needs its own design. It could run as a separate user so that agents cannot read the credentials.
 - **Per-client connector lists.** Access tokens already limit what a caller may do with a connector. Lists can be added to `clients.yml` if clients need to be separated.
