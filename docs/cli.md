@@ -6,7 +6,7 @@ This is the reference for mfleet's command shape. Update it in the same PR as an
 
 - Each top-level command is a singular noun for one area (`connector`, `skill`, `agent`, `config`, `service`). The one exception is `mcp`, which is a mode, not an area.
 - Under a noun come fixed verbs, then arguments: `mfleet <noun> <verb> <args>`. User-defined names, such as connector or tool names, only ever appear as arguments, never as subcommands, so nothing needs to be reserved.
-- `service` covers the ways to run mfleet in the background, and each of them is a noun of its own: `mfleet service gateway <verb>`. A noun may nest once more when it manages things of its own, as in `mfleet service gateway token generate`. The other areas stay flat.
+- `service` holds mfleet's two separate services, the gateway and the client daemon. Each is a noun of its own: `mfleet service gateway <verb>` and `mfleet service client-daemon <verb>`. A noun may nest once more when it manages things of its own, as in `mfleet service gateway token generate`. The other areas stay flat.
 - Shortcuts such as a top-level `mfleet call` may be added later as aliases. The long form stays canonical.
 
 ## Command tree
@@ -41,12 +41,14 @@ mfleet
 │   ├── add <name> …                      (later)
 │   └── remove <name>                     (later)
 ├── service
-│   └── gateway
-│       ├── start                         serve this host's connectors to other hosts
-│       │   ├── --listen <addr:port>      default 127.0.0.1:8437
-│       │   └── --trusted-proxy <ip-or-cidr>  proxy whose X-Forwarded-For counts (repeatable)
-│       └── token
-│           └── generate <name>           print a client token and its clients.yml entry
+│   ├── gateway
+│   │   ├── start                         serve this host's connectors to other hosts
+│   │   │   ├── --listen <addr:port>      default 127.0.0.1:8437
+│   │   │   └── --trusted-proxy <ip-or-cidr>  proxy whose X-Forwarded-For counts (repeatable)
+│   │   └── token
+│   │       └── generate <name>           print a client token and its clients.yml entry
+│   └── client-daemon
+│       └── start                         run this host's local daemon (later)
 ├── skill …                               (later)
 ├── agent …                               (later)
 ├── config …                              (later)
