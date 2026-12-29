@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -28,12 +28,18 @@ use rmcp::transport::auth::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::time::{sleep, timeout};
 use url::{Host, Url};
 
 use crate::{HttpEndpoint, mcp::Redactor};
 
 /// The token file in the state directory.
 pub const TOKENS_FILE: &str = "tokens.sops.yml";
+
+/// Limits a token refresh, which holds the token file's lock and so keeps
+/// every other OAuth connector waiting.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The connector has no usable tokens: none were stored, or the authorization
 /// server rejected the refresh token. The user has to log in again.
@@ -84,7 +90,7 @@ struct Inner {
     cache: Mutex<Option<Value>>,
     /// Metadata found by a login, saved with the credentials it produces.
     metadata: Mutex<Option<Value>>,
-    /// Whether rmcp holds the refresh lock, so saving must not take it again.
+    /// Whether a refresh holds the file lock, so saving must not take it again.
     locked: AtomicBool,
     /// Every token loaded or saved, so callers can redact them.
     tokens: Mutex<Vec<String>>,
@@ -117,7 +123,15 @@ impl TokenStore {
     }
 
     /// Deletes this connector's tokens; returns whether there were any.
+    /// Waits for the file lock by blocking the thread, so not for async code.
     pub fn logout(&self) -> Result<bool> {
+        let _lock = self.inner.file.lock()?;
+        self.drop_cache();
+        self.remove()
+    }
+
+    /// Like `update`, for a caller that holds the file lock.
+    fn remove(&self) -> Result<bool> {
         let mut removed = false;
         self.update(|connectors| removed = connectors.remove(&self.inner.name).is_some())?;
         Ok(removed)
@@ -147,10 +161,9 @@ impl TokenStore {
         Ok(entry.map(|entry| Entry(entry.clone())))
     }
 
-    /// Changes the `connectors` map under the file lock, so a process
-    /// writing another connector's tokens at the same time loses nothing.
+    /// Changes the `connectors` map. The caller holds the file lock, so a
+    /// process writing another connector's tokens at the same time loses nothing.
     fn update(&self, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
-        let _lock = self.lock_unless_held()?;
         let mut file = self.read()?;
         let file_map = file
             .as_object_mut()
@@ -172,14 +185,24 @@ impl TokenStore {
     }
 
     /// Takes the file lock and drops the cache, so the next read sees what
-    /// other processes wrote. Returns None while rmcp already holds the lock.
-    fn lock_unless_held(&self) -> Result<Option<File>> {
+    /// other processes wrote. Returns None while a refresh already holds the
+    /// lock. Waiting yields to other tasks, one of which may be the holder.
+    async fn lock_unless_held(&self) -> Result<Option<File>> {
         if self.inner.locked.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let lock = self.inner.file.lock()?;
-        *self.inner.cache.lock().unwrap() = None;
+        let lock = loop {
+            if let Some(lock) = self.inner.file.try_lock()? {
+                break lock;
+            }
+            sleep(LOCK_POLL_INTERVAL).await;
+        };
+        self.drop_cache();
         Ok(Some(lock))
+    }
+
+    fn drop_cache(&self) {
+        *self.inner.cache.lock().unwrap() = None;
     }
 
     fn remember_tokens(&self, credentials: &Value) {
@@ -257,7 +280,7 @@ fn store_error(error: anyhow::Error) -> AuthError {
     AuthError::CredentialStoreError(format!("{error:#}"))
 }
 
-/// Clears the lock flag when rmcp releases the refresh lock.
+/// Clears the lock flag when the refresh lock is released.
 struct HeldLock {
     _lock: File,
     store: TokenStore,
@@ -287,6 +310,7 @@ impl CredentialStore for TokenStore {
             .map_err(|error| store_error(anyhow!("could not store credentials: {error}")))?;
         self.remember_tokens(&credentials);
         let metadata = self.inner.metadata.lock().unwrap().clone();
+        let _lock = self.lock_unless_held().await.map_err(store_error)?;
         self.update(|connectors| {
             let metadata = metadata
                 .or_else(|| {
@@ -311,7 +335,8 @@ impl CredentialStore for TokenStore {
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
-        self.logout().map(drop).map_err(store_error)
+        let _lock = self.lock_unless_held().await.map_err(store_error)?;
+        self.remove().map(drop).map_err(store_error)
     }
 
     /// A rejected refresh token is useless, so `show` should say login required.
@@ -320,7 +345,7 @@ impl CredentialStore for TokenStore {
     }
 
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
-        let lock = self.lock_unless_held().map_err(store_error)?;
+        let lock = self.lock_unless_held().await.map_err(store_error)?;
         let Some(lock) = lock else {
             return Ok(None);
         };
@@ -387,14 +412,24 @@ async fn refresh(endpoint: &HttpEndpoint, store: &TokenStore, entry: Entry) -> R
     {
         manager.set_refresh_scopes(scopes.iter().cloned());
     }
-    match manager.refresh_token().await {
-        Ok(_) => {}
-        Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
+    // Taken here rather than by rmcp, which then skips it, so that the time
+    // limit does not count the wait for another connector's refresh.
+    let _guard = store
+        .acquire_refresh_guard()
+        .await
+        .context("could not refresh the OAuth access token")?;
+    match timeout(REFRESH_TIMEOUT, manager.refresh_token()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_))) => {
             return Err(LoginRequired.into());
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             return Err(anyhow!(error).context("could not refresh the OAuth access token"));
         }
+        Err(_) => bail!(
+            "could not refresh the OAuth access token: the authorization server did not answer within {} seconds",
+            REFRESH_TIMEOUT.as_secs()
+        ),
     }
     // The refresh saved the new tokens, which the store has cached.
     let tokens = store
@@ -827,13 +862,14 @@ mod tests {
         // instead of hanging it.
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
                 .build()
                 .unwrap();
             runtime.block_on(async {
                 let first = store.acquire_refresh_guard().await.unwrap();
                 assert!(first.is_some());
                 // While held, saving must not try to take the lock again.
-                assert!(store.lock_unless_held().unwrap().is_none());
+                assert!(store.lock_unless_held().await.unwrap().is_none());
                 drop(first);
                 let second = store.acquire_refresh_guard().await.unwrap();
                 assert!(second.is_some(), "the guard was not released");
@@ -843,6 +879,63 @@ mod tests {
         finished
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the refresh lock was not released");
+    }
+
+    /// The clock is paused, so the limit passes without a real wait.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_gives_up_on_a_silent_authorization_server() {
+        // Connections reach the backlog, but nothing ever answers them.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", silent.local_addr().unwrap());
+        let url = Url::parse(&format!("{base}/mcp")).unwrap();
+        let entry = json!({
+            "resource": url.as_str(),
+            "metadata": {
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
+            },
+            "credentials": {
+                "client_id": "c",
+                "token_response": {
+                    "access_token": "atok-1",
+                    "token_type": "bearer",
+                    "expires_in": 0,
+                    "refresh_token": "rtok-1",
+                },
+                "granted_scopes": [],
+                "token_received_at": 0,
+                "issuer": base,
+            },
+        });
+        let file = json!({"connectors": {"x": entry}});
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path(), "x", &url, Vec::new());
+        // A held lock keeps the cache, so the test needs no sops.
+        store.inner.locked.store(true, Ordering::SeqCst);
+        *store.inner.cache.lock().unwrap() = Some(file.clone());
+        let mut endpoint = HttpEndpoint {
+            config: crate::HttpConnector {
+                url: crate::Template::parse(url.as_str()).unwrap(),
+                headers: Default::default(),
+                auth: None,
+            },
+            url,
+            headers: Default::default(),
+            secrets: Vec::new(),
+            oauth: None,
+        };
+
+        let start = tokio::time::Instant::now();
+        let error = authorize(&mut endpoint, &store).await.unwrap_err();
+        assert_eq!(start.elapsed().as_secs(), REFRESH_TIMEOUT.as_secs());
+        assert!(!error.is::<LoginRequired>());
+        assert_eq!(
+            error.to_string(),
+            "could not refresh the OAuth access token: the authorization server did not answer within 15 seconds"
+        );
+        assert_eq!(store.read().unwrap(), file);
     }
 
     #[test]

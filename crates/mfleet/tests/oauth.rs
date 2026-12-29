@@ -91,6 +91,8 @@ struct AuthState {
     /// Access tokens the resource accepts. Like a real server, it keeps
     /// accepting older ones after a refresh.
     access: HashSet<String>,
+    /// Refresh tokens not yet used. Each works once.
+    refresh: HashSet<String>,
     expires_in: u64,
     refresh_mode: RefreshMode,
     registrations: u32,
@@ -130,6 +132,7 @@ async fn serve(connector_auth: &str) -> Fixture {
         base: base.clone(),
         generation: 0,
         access: HashSet::new(),
+        refresh: HashSet::new(),
         expires_in: 3600,
         refresh_mode: RefreshMode::Rotate,
         registrations: 0,
@@ -304,10 +307,11 @@ async fn token(
                     )
                         .into_response();
                 }
-                RefreshMode::Rotate if presented != format!("rtok-{}", auth.generation) => {
-                    return invalid_grant();
+                RefreshMode::Rotate => {
+                    if !auth.refresh.remove(&presented) {
+                        return invalid_grant();
+                    }
                 }
-                RefreshMode::Rotate => {}
             }
         }
         _ => return invalid_grant(),
@@ -315,11 +319,13 @@ async fn token(
     auth.generation += 1;
     let access = format!("atok-{}", auth.generation);
     auth.access.insert(access.clone());
+    let refresh = format!("rtok-{}", auth.generation);
+    auth.refresh.insert(refresh.clone());
     Json(json!({
         "access_token": access,
         "token_type": "Bearer",
         "expires_in": auth.expires_in,
-        "refresh_token": format!("rtok-{}", auth.generation),
+        "refresh_token": refresh,
         "scope": "mcp",
     }))
     .into_response()
@@ -1002,7 +1008,7 @@ async fn state_dir_falls_back_to_xdg_state_home_then_home() {
 
 const NEEDS_LOGIN_FIX: &str = "mfleet connector login";
 
-/// Adds another OAuth connector for the same server. It has no login.
+/// Adds another OAuth connector for the same server, without logging in.
 fn add_connector(fixture: &Fixture, name: &str) {
     let base = fixture.with(|auth| auth.base.clone());
     let file = fixture.config.path().join(format!("connectors/{name}.yml"));
@@ -1071,6 +1077,32 @@ async fn search_reports_a_connector_that_needs_login_next_to_a_healthy_one() {
     assert_eq!(problems[0]["fix"], format!("{NEEDS_LOGIN_FIX} needy"));
     assert_eq!(problems[0]["tools_searched"], false);
     assert!(problems[0]["cached_age_seconds"].is_null());
+}
+
+/// The refreshes run in one process and share the token file's lock, so one
+/// must not block the thread while another holds the lock for its request.
+#[tokio::test]
+async fn search_refreshes_several_oauth_connectors() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    add_connector(&fixture, "other");
+    fixture.with(|auth| auth.expires_in = 0);
+    login(&fixture, 0).await;
+    login_as(&fixture, "other", 0).await;
+
+    // run() kills mfleet and fails if it does not finish in time.
+    let output = run(&fixture, &["search", "echo", "--refresh", "--json"], 0).await;
+    let report = report(&output);
+    assert_eq!(report["problems"], json!([]));
+    assert_eq!(report["results"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(fixture.with(|auth| auth.refresh_tokens_seen.len()), 2);
+
+    // Neither connector's rotated tokens overwrote the other's.
+    run(&fixture, &["search", "echo", "--refresh", "--json"], 0).await;
+    let seen = fixture.with(|auth| auth.refresh_tokens_seen.clone());
+    assert_eq!(HashSet::<String>::from_iter(seen).len(), 4);
 }
 
 #[tokio::test]

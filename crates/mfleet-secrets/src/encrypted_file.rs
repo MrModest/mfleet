@@ -9,7 +9,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -43,7 +43,30 @@ impl EncryptedFile {
     /// Takes an exclusive lock that other processes wait for, released when
     /// the returned file is dropped. The lock lives in a separate `.lock`
     /// file, because writing replaces the data file.
+    ///
+    /// Blocks the thread while another process, or another handle in this
+    /// one, holds the lock. Async code must poll [`Self::try_lock`] instead:
+    /// the holder may be a task that needs this thread to finish.
     pub fn lock(&self) -> Result<File> {
+        let (file, path) = self.open_lock()?;
+        file.lock()
+            .with_context(|| format!("could not lock {}", path.display()))?;
+        Ok(file)
+    }
+
+    /// Like [`Self::lock`], but returns None when the lock is already held.
+    pub fn try_lock(&self) -> Result<Option<File>> {
+        let (file, path) = self.open_lock()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("could not lock {}", path.display()))
+            }
+        }
+    }
+
+    fn open_lock(&self) -> Result<(File, PathBuf)> {
         let mut name = self.path.clone().into_os_string();
         name.push(".lock");
         let path = PathBuf::from(name);
@@ -55,11 +78,7 @@ impl EncryptedFile {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        // ponytail: blocks the thread while another process holds the lock,
-        // which is fine for a CLI with nothing else to run meanwhile.
-        file.lock()
-            .with_context(|| format!("could not lock {}", path.display()))?;
-        Ok(file)
+        Ok((file, path))
     }
 
     /// Decrypts the file, returning None when it does not exist.
@@ -401,10 +420,8 @@ mod tests {
         // flock locks belong to the open file, so a second open conflicts
         // just as another process would.
         let other = File::open(dir.path().join("tokens.sops.yml.lock")).unwrap();
-        assert!(matches!(
-            other.try_lock(),
-            Err(fs::TryLockError::WouldBlock)
-        ));
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(file.try_lock().unwrap().is_none());
         drop(held);
         // A child forked by another test may share the lock until it execs,
         // so give it a moment instead of expecting the lock at once.
