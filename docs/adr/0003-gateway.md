@@ -16,7 +16,7 @@ The same server may later offer more of mfleet than connectors, and a local daem
 
 `mfleet service gateway start` serves the connectors configured on its host. A client host names the gateway in `config.yml` and has a file with `type: gateway` for each connector it uses. `list`, `show`, `call` and `search` then work as they do for a local connector, with the same output and exit codes. [docs/cli.md](../cli.md#gateway) is the reference.
 
-`service` is a new top-level noun, because a gateway is a way to run mfleet, not a kind of connector. A daemon would become `mfleet service daemon`.
+`service` is a new top-level noun, because a gateway is a way to run mfleet, not a kind of connector.
 
 ### Protocol
 
@@ -24,12 +24,14 @@ The gateway speaks JSON over HTTP and is served by axum. It has no TLS of its ow
 
 | Route | Answer |
 |---|---|
-| `GET /v1/connectors/{name}` | Type, URL without its query, header and environment names, authentication, login state, metadata |
+| `GET /v1/connectors/{name}` | Type, scheme, host and port of the URL, header and environment names, authentication, login state, metadata |
 | `GET /v1/connectors/{name}/metadata` | `source` and `prerequisites` |
 | `GET /v1/connectors/{name}/tools` | MCP tools |
 | `POST /v1/connectors/{name}/call` | MCP tool result. The body has `tool`, `arguments` and an optional `access_token` |
 
 Success is a 200 with the data. A failed operation is a 422 with `kind`, `message`, and sometimes `command` and `prerequisites`. The client maps `kind` to an exit code and writes the advice itself, because only the client knows the connector's local name. Every failure has the same status because the kind is in the body, and because some proxies replace the body of a 5xx response. A rejected client gets a 401 with no body.
+
+A call that fails after its request was sent may still have run its tool. The client never retries it, and the error says that the tool may have run.
 
 The server, `clients.yml`, authentication, error format and log belong to mfleet as a whole. Only the routes under `/v1/connectors/` are about connectors.
 
@@ -55,7 +57,7 @@ Any client may use any connector on the gateway. `require_access_token` limits c
 
 ### Credentials
 
-Values in a connector file can be literal credentials that mfleet has no way to recognise. The gateway therefore sends clients the names of headers and environment variables but never their values, drops the URL query, and never sends arguments. For the same reason, an invalid connector file is reported without the parser's message, which can quote the file.
+Values in a connector file can be literal credentials that mfleet has no way to recognise. The gateway therefore sends clients the names of headers and environment variables but never their values, and it never sends arguments. Of a URL it sends only the scheme, host and port, because some servers take their token in the path or the query. It also removes the path from errors about the server. For the same reason, an invalid connector file is reported without the parser's message, which can quote the file.
 
 Tool lists, results and errors are redacted on the gateway before they are sent. The client's own token must be a `${secret:...}` reference. The client uses HTTPS except to loopback and does not follow redirects.
 
@@ -73,6 +75,6 @@ Tool lists, results and errors are redacted on the gateway before they are sent.
 
 - **gRPC.** It would add code generation and HTTP/2 requirements for proxies, and MCP results are JSON already.
 - **MCP endpoints.** The gateway could offer each connector as an MCP server. MCP has no place for login state, metadata, access tokens or typed errors, so `show`, `search` and exit codes would behave differently for these connectors, and later areas such as skills would need a second protocol.
-- **Admin tokens.** A token that manages clients would need an API that writes `clients.yml`, which the owner generates. Editing the file on the gateway host is enough.
-- **A daemon now.** A local daemon with the same API on a Unix socket would save sops runs, but nothing needs it yet. The operations layer and the routes can be used for one later.
+- **Admin tokens.** Only some client tokens would have been able to run `access`, `login` and `logout`. The owner wants to log in from any host, and approval of `access` will come from the owner directly in a later change, so there is no need for two kinds of token.
+- **A daemon now.** The owner wants a local daemon as a later step with its own design. It would offer the same API on a Unix socket, possibly under a separate user so that agents cannot read the credentials. The operations and the routes can be used for it.
 - **Per-client connector lists.** Access tokens already limit what a caller may do with a connector. Lists can be added to `clients.yml` if clients need to be separated.

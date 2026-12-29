@@ -97,7 +97,7 @@ fn write_details(out: &mut impl Write, remote: &Remote, details: &Details) -> io
         writeln!(out, "Metadata: {fields} ({command})")?;
     }
     if let Some(url) = &details.url {
-        writeln!(out, "URL, without any query: {url}")?;
+        writeln!(out, "URL, without path and query: {url}")?;
     }
     for (label, names) in [
         ("Header", &details.header_names),

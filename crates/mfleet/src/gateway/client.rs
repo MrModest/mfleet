@@ -224,14 +224,27 @@ impl Remote {
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
+        // A failed call may have done its work, such as sending an email.
+        let may_have_run = if route == "/call" {
+            "\n  The tool may have run. Check before you call it again."
+        } else {
+            ""
+        };
         let unreachable = |error: reqwest::Error| {
-            (
-                Failure::Connection,
+            let error = if may_have_run.is_empty() || error.is_connect() {
                 anyhow!(
                     "could not reach the gateway {host}: {}",
                     request_cause(&error)
-                ),
-            )
+                )
+            } else if error.is_timeout() {
+                anyhow!("the gateway {host} did not answer in time{may_have_run}")
+            } else {
+                anyhow!(
+                    "lost the connection to the gateway {host}: {}{may_have_run}",
+                    request_cause(&error)
+                )
+            };
+            (Failure::Connection, error)
         };
         let response = request.send().await.map_err(unreachable)?;
         let status = response.status();
@@ -253,7 +266,9 @@ impl Remote {
         if status == StatusCode::OK {
             return body
                 .and_then(|body| serde_json::from_value(body).ok())
-                .with_context(|| format!("{host} did not answer like an mfleet gateway"))
+                .with_context(|| {
+                    format!("{host} did not answer like an mfleet gateway{may_have_run}")
+                })
                 .code(Failure::Connection);
         }
         let fault: Option<Fault> = body.and_then(|body| serde_json::from_value(body).ok());
@@ -267,10 +282,21 @@ impl Remote {
                 ),
             ),
             Some(fault) => (fault.failure(), fault.into()),
-            None => (
-                Failure::Connection,
-                anyhow!("the gateway {host} answered HTTP {}", status.as_u16()),
-            ),
+            None => {
+                // A proxy answers 5xx when it gives up on the gateway.
+                let advice = if status.is_server_error() {
+                    may_have_run
+                } else {
+                    ""
+                };
+                (
+                    Failure::Connection,
+                    anyhow!(
+                        "the gateway {host} answered HTTP {}{advice}",
+                        status.as_u16()
+                    ),
+                )
+            }
         })
     }
 }

@@ -28,7 +28,7 @@ use ipnet::IpNet;
 use serde::Serialize;
 use tokio::{net::TcpListener, time::timeout};
 
-use mfleet_connectors::{Connector, ConnectorMetadata, Transport, mcp::Shutdown};
+use mfleet_connectors::{Connector, ConnectorMetadata, Endpoint, Transport, mcp::Shutdown};
 use mfleet_secrets::Secrets;
 
 use super::{CallRequest, MAX_REQUEST_BYTES, clients};
@@ -359,10 +359,91 @@ fn run_operation<T>(
         tokio::select! {
             biased;
             _ = shutdown.interrupt.cancelled() => {
-                Err((Failure::Connection, anyhow!("the gateway is shutting down")))
+                Err((Failure::Connection, anyhow!("the gateway shut down before the operation finished")))
             }
             result = running => result,
         }
     })
-    .map_err(|(failure, error)| Fault::classify(failure, &error, &target.metadata))
+    .map_err(|(failure, error)| {
+        let mut fault = Fault::classify(failure, &error, &target.metadata);
+        if let Endpoint::Http(endpoint) = &target.endpoint {
+            let (host, path) = endpoint.redacted_host_and_path();
+            fault.message = hide_path(&fault.message, &host, &path);
+        }
+        fault
+    })
+}
+
+/// Cuts the server's URLs in an error down to their origin, and removes its
+/// path where the server quotes it alone, as in `Cannot POST /s/token/mcp`.
+/// Some servers take their token in the path. This is for errors only: in a
+/// tool result, a path such as `/mcp` may be part of the data.
+fn hide_path(message: &str, host: &str, path: &str) -> String {
+    let start = format!("://{host}");
+    let mut parts = message.split(&start);
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        text.push_str(&start);
+        let port = part.strip_prefix(':').map_or(0, |rest| {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 { 0 } else { digits + 1 }
+        });
+        let (port, rest) = part.split_at(port);
+        text.push_str(port);
+        if !rest.starts_with(['/', '?', '#']) {
+            text.push_str(rest);
+            continue;
+        }
+        // URLs percent-encode these, so the first one ends the URL. What
+        // punctuation precedes it belongs to the sentence.
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
+            .unwrap_or(rest.len());
+        let (url, after) = rest.split_at(end);
+        let kept = url
+            .trim_end_matches([')', ']', '\'', ':', ';', ',', '.'])
+            .len();
+        text.push_str(&url[kept..]);
+        text.push_str(after);
+    }
+    if path.len() > 1 {
+        text = text.replace(path, "[path]");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_name_only_the_origin() {
+        for (message, expected) in [
+            (
+                "could not connect to https://example.com/s/tok/mcp: refused",
+                "could not connect to https://example.com: refused",
+            ),
+            (
+                "error sending request for url (https://example.com:8443/s/tok/mcp?a=b), again",
+                "error sending request for url (https://example.com:8443), again",
+            ),
+            // A redirect on the same host.
+            (
+                "\"http://example.com/s/tok/other)x/\" and https://example.com/tok",
+                "\"http://example.com\" and https://example.com",
+            ),
+            (
+                "HTTP 404: Cannot POST /s/tok/mcp",
+                "HTTP 404: Cannot POST [path]",
+            ),
+            (
+                "see https://docs.example.net/mcp, https://example.com and https://example.com.",
+                "see https://docs.example.net/mcp, https://example.com and https://example.com.",
+            ),
+            ("https://example.com: x", "https://example.com: x"),
+        ] {
+            assert_eq!(hide_path(message, "example.com", "/s/tok/mcp"), expected);
+        }
+        assert_eq!(hide_path("a/b", "example.com", "/"), "a/b");
+    }
 }

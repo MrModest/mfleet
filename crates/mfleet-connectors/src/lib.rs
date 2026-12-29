@@ -113,6 +113,18 @@ impl Endpoint {
     }
 }
 
+impl HttpEndpoint {
+    /// The host and path of the URL as errors show them, with secrets redacted.
+    pub fn redacted_host_and_path(&self) -> (String, String) {
+        let redactor = mcp::Redactor::new(&self.secrets);
+        let host = self.url.host_str().unwrap_or_default();
+        (
+            redactor.redact(host.to_owned()),
+            redactor.redact(self.url.path().to_owned()),
+        )
+    }
+}
+
 pub struct StdioEndpoint {
     pub config: StdioConnector,
     pub cwd: PathBuf,

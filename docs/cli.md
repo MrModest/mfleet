@@ -291,7 +291,7 @@ connector: gmail
 | Command | Behaviour for a gateway connector |
 |---|---|
 | `list` | Reads the local file only and does not contact the gateway. |
-| `call` | Runs on the gateway, with the same output, `--json` and exit codes as a local connector. `--access-token` is passed on. The payload may be up to 16 MiB. Results are never cached. |
+| `call` | Runs on the gateway, with the same output, `--json` and exit codes as a local connector. `--access-token` is passed on. The payload may be up to 16 MiB. Results are never cached, and a failed call is never retried. |
 | `call <tool> --help` | Prints the tool from the cached list. If the list does not have the tool, mfleet fetches it again. |
 | `show` | Asks the gateway for the connector's details and login state each time. The tool list may come from the cache, and then the heading gives its age. |
 | `show --metadata` | Reads the metadata from the gateway. |
@@ -300,7 +300,14 @@ connector: gmail
 
 The client caches a gateway connector's tools for a day, input schemas included. `--refresh` on `show`, `call --help` and `search` fetches them again. For local connectors, `show` and `call --help` always fetch the tools, so there `--refresh` changes nothing. While search uses a cached list that is less than a day old, it does not notice that a login on the gateway has expired.
 
-`show` prints header and environment variable names without their values, and the URL without its query, because a value in a connector file may be a literal credential. It never shows a stdio connector's command or arguments.
+`show` prints header and environment variable names without their values, because a value in a connector file may be a literal credential. Of the URL it prints only the scheme, host and port, because some servers take their token in the path or the query. Errors from the gateway leave out the path too. `show` never prints a stdio connector's command or arguments.
+
+If a `call` loses its connection to the gateway or gets no answer in time, the tool may already have run. The error then says so, and to check before calling the tool again. It exits 4, like a gateway that could not be reached at all:
+
+```
+error: the gateway https://mfleet.example.com did not answer in time
+  The tool may have run. Check before you call it again.
+```
 
 Errors name the connector as this host knows it. A command that must be run on the gateway host says so and uses the connector's name there:
 
@@ -369,7 +376,7 @@ Run `mfleet connector search "create issue"` to search configured connectors. Se
 
 MCP tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. Built-in connectors list their tools on every search and are never cached. For [gateway connectors](#gateway) the cache also holds the input schemas, and a change to the gateway or to `connector` invalidates the entry. A change to the resolved URL or configured headers invalidates the entry. For stdio, the command, arguments, working directory, and environment variable names make up the cache key. Environment values and OAuth access tokens are excluded. The cache stores redacted tool names and descriptions and an endpoint fingerprint, never a token. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools, for OAuth connectors too.
 
-An HTTP connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message.
+An HTTP connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message. For a gateway connector the URL has no path either.
 
 If a refresh fails, search lists the problem after the matches on stdout. It reports the age of any cached list it used and explicitly says when a connector had no tools it could search. With `--json`, stdout is an object containing `results` and `problems` arrays. Each result has `connector`, `tool`, and `description`. Each problem has `kind`, `connector` (null for a directory-wide problem), `reason`, `fix`, `tools_searched`, and `cached_age_seconds` (null when no cached list was used). `kind` is `login_required`, `unreachable`, `config`, or `cache`.
 
@@ -395,7 +402,7 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 1 | The tool or operation reported an error, such as an MCP result with `isError: true` or `connector access` finding no tools that match the filters |
 | 2 | Usage error: bad arguments, an invalid payload, a payload over 16 MiB for a gateway connector, or `connector access` without terminal stdin and stdout |
 | 3 | Config error: a gateway that rejects this client, an invalid `config.yml`, a connector the gateway does not have, `access`, `login` or `logout` for a gateway connector, unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
-| 4 | Connector or gateway unreachable, an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
+| 4 | Connector or gateway unreachable, a `call` whose connection to the gateway was lost or timed out (the tool may have run), an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
 | 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An HTTP 403 with an `insufficient_scope` challenge means the login lacks a scope the tool needs; the message lists the scopes the server accepts and, for an OAuth connector, says to check `auth.oauth.scopes` and log in again. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
 
 Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits. `mfleet service gateway start` exits 0 after any of these signals, because that is how a service is stopped.

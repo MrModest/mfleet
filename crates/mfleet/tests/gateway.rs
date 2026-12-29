@@ -19,7 +19,7 @@ use axum::{
     extract::Request,
     http::StatusCode,
     middleware::{self, Next},
-    response::Redirect,
+    response::{IntoResponse, Redirect},
     routing::any,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -40,7 +40,7 @@ use support::{
     ClientHost, Gateway, all_text, client_entry, mfleet, stderr, stdout, token_hash, write_clients,
 };
 use tempfile::TempDir;
-use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::Semaphore, time::timeout};
 
 const TOKEN: &str = "mfg_test-client-token";
 const PAYLOAD: &str = r#"{"message":"hi"}"#;
@@ -130,13 +130,40 @@ async fn upstream() -> Upstream {
     );
     let requests = Arc::clone(&upstream.requests);
     let app = Router::new()
-        .nest_service("/mcp", service)
+        .nest_service("/mcp", service.clone())
+        .nest_service("/s/cred-path/mcp", service)
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             requests.fetch_add(1, Ordering::SeqCst);
             next.run(request)
         }));
     upstream.url = format!("{}/mcp", serve(app).await);
     upstream
+}
+
+/// Forwards to `upstream`, but answers `tools/list` with an error that quotes
+/// the path, and drops the connection on `tools/call`.
+async fn reject_tool_requests(upstream: Upstream) -> String {
+    let service = StreamableHttpService::new(
+        move || Ok(upstream.clone()),
+        LocalSessionManager::default().into(),
+        Default::default(),
+    );
+    let app = Router::new()
+        .nest_service("/s/cred-path/mcp", service)
+        .layer(middleware::from_fn(async |request: Request, next: Next| {
+            let (parts, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap_or_default();
+            if message["method"] == "tools/list" {
+                let quoted = format!("Cannot POST {}", parts.uri.path());
+                let error = json!({"code": -32000, "message": quoted});
+                let reply = json!({"jsonrpc": "2.0", "id": message["id"], "error": error});
+                return axum::Json(reply).into_response();
+            }
+            assert_ne!(message["method"], "tools/call", "this drops the connection");
+            next.run(Request::from_parts(parts, body.into())).await
+        }));
+    serve(app).await
 }
 
 impl Upstream {
@@ -216,10 +243,10 @@ async fn gateway_connectors_behave_like_local_ones() {
     assert_eq!(
         show,
         format!(
-            "File: {}\nType: gateway\nGateway: {}\nConnector on the gateway: mail\nGateway reachable: yes\nType on the gateway: mcp (http)\nMetadata: source (mfleet connector show inbox --metadata=full)\nURL, without any query: {}\nTools:\n  echo  Echo a message.\n  slow  Wait.\n",
+            "File: {}\nType: gateway\nGateway: {}\nConnector on the gateway: mail\nGateway reachable: yes\nType on the gateway: mcp (http)\nMetadata: source (mfleet connector show inbox --metadata=full)\nURL, without path and query: {}\nTools:\n  echo  Echo a message.\n  slow  Wait.\n",
             client.dir.path().join("connectors/inbox.yml").display(),
             gateway.address,
-            upstream.url
+            upstream.url.trim_end_matches("/mcp")
         )
     );
     let source = client.run(&["show", "inbox", "--metadata=source"], 0).await;
@@ -300,6 +327,7 @@ async fn cached_tools_need_no_gateway_and_refresh_does() {
     ] {
         let output = client.run(args, 4).await;
         assert!(stderr(&output).contains(&unreachable), "{output:?}");
+        assert!(!stderr(&output).contains("may have run"), "{output:?}");
     }
     let show = client.run(&["show", "inbox"], 4).await;
     assert!(stdout(&show).ends_with("Gateway reachable: no\n"));
@@ -707,15 +735,22 @@ async fn clients_never_receive_a_credential() {
     }
     let upstream = upstream().await;
     let http = format!(
-        "type: mcp\nurl: {}?session=cred-query\nheaders:\n  Authorization: Bearer cred-bearer\n  X-Custom: cred-header\n  X-Secret: ${{secret:mail.token}}\n",
-        upstream.url
+        "type: mcp\nurl: {}/s/cred-path/mcp?session=cred-query\nheaders:\n  Authorization: Bearer cred-bearer\n  X-Custom: cred-header\n  X-Secret: ${{secret:mail.token}}\n",
+        upstream.url.trim_end_matches("/mcp")
     );
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let quoting = reject_tool_requests(upstream.clone()).await;
+    let in_path = |origin: &str| format!("type: mcp\nurl: {origin}/s/cred-path/mcp\n");
     let stdio = format!(
         "type: mcp\ncommand: python3\nargs: ['{STDIO_FIXTURE}', normal, cred-arg]\nenv:\n  API_KEY: cred-env\n  TEST_TOKEN: ${{secret:mail.token}}\n"
     );
     let host = gateway_host(&[
         ("http", &http),
         ("stdio", &stdio),
+        ("dead", &in_path(&dead)),
+        ("quoting", &in_path(&quoting)),
         // Parse errors can quote the line they are about.
         (
             "invalid",
@@ -734,21 +769,36 @@ async fn clients_never_receive_a_credential() {
         return;
     };
     let mut received = String::new();
-    for name in ["http", "stdio", "invalid", "scheme"] {
+    for (name, code) in [
+        ("http", 0),
+        ("stdio", 0),
+        ("dead", 4),
+        ("quoting", 4),
+        ("invalid", 3),
+        ("scheme", 3),
+    ] {
         client.gateway_connector(name, name);
         for route in ["", "/metadata", "/tools"] {
             let route = format!("/v1/connectors/{name}{route}");
             received += &get(&gateway, &route, Some(TOKEN), None).await.1;
         }
-        let code = if name == "invalid" || name == "scheme" {
-            3
-        } else {
-            0
-        };
         for args in [&["show", name][..], &["show", name, "--refresh"]] {
             received += &all_text(&client.run(args, code).await);
         }
     }
+    let output = client.run(&["call", "dead", "echo", "{}"], 4).await;
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "error: on the gateway: could not connect to {dead}: error sending request (connection refused)\n"
+        )
+    );
+    let output = client.run(&["call", "quoting", "echo", "{}"], 4).await;
+    assert!(
+        stderr(&output).contains(&format!("for url ({quoting})")),
+        "{output:?}"
+    );
+    received += &all_text(&output);
     let quoted = r#"{"message":"cred-secret cred-bearer"}"#;
     let output = client.run(&["call", "http", "echo", quoted], 0).await;
     assert_eq!(stdout(&output), "[redacted] [redacted]\n");
@@ -765,6 +815,7 @@ async fn clients_never_receive_a_credential() {
     // The names are there, so the checks above looked at real output.
     for expected in [
         "Header names: Authorization, X-Custom, X-Secret\n",
+        "Cannot POST [path]",
         "Environment names: API_KEY, TEST_TOKEN\n",
         "Type on the gateway: mcp (stdio)\n",
         "Echo over stdio. [redacted]",
@@ -964,8 +1015,48 @@ async fn the_token_never_follows_a_redirect_and_odd_answers_exit_four() {
         client.gateway_connector(name, name);
         let output = client.run(&["call", name, "echo", "{}"], 4).await;
         assert!(stderr(&output).contains(expected), "{output:?}");
+        // Only these two answers leave open whether the tool ran.
+        assert_eq!(
+            stderr(&output).contains("The tool may have run."),
+            name == "html" || name == "down",
+            "{output:?}"
+        );
     }
     assert_eq!(visits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_call_that_loses_its_connection_says_the_tool_may_have_run() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !String::from_utf8_lossy(&request).contains(r#""tool":"echo""#) {
+                if stream.read_buf(&mut request).await.unwrap() == 0 {
+                    break;
+                }
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let Some(client) = ClientHost::new(&address, TOKEN) else {
+        return;
+    };
+    client.gateway_connector("ex", "ex");
+    let output = client.run(&["call", "ex", "echo", "{}"], 4).await;
+    let message = stderr(&output);
+    assert!(
+        message.starts_with(&format!(
+            "error: lost the connection to the gateway {address}: "
+        )) && message.ends_with("\n  The tool may have run. Check before you call it again.\n"),
+        "{message}"
+    );
+    // mfleet does not retry on its own either.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

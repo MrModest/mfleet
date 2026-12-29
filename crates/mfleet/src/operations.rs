@@ -237,11 +237,11 @@ pub(crate) async fn call(
 
 /// What the gateway tells a client about a connector. Values in a connector
 /// file may be literal credentials, so this holds only what cannot be one: no
-/// URL query, no header or environment values, no command line.
+/// URL path or query, no header or environment values, no command line.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Details {
     pub(crate) transport: TransportKind,
-    /// Scheme, host and path as written, with references unresolved.
+    /// Scheme, host and port as written, with references unresolved.
     pub(crate) url: Option<String>,
     pub(crate) header_names: Vec<String>,
     pub(crate) env_names: Vec<String>,
@@ -289,12 +289,7 @@ pub(crate) fn details(target: Target) -> CliResult<Details> {
             let http = &endpoint.config;
             details.transport = TransportKind::Http;
             // Resolving the endpoint already refused a URL with userinfo.
-            details.url = http
-                .url
-                .to_string()
-                .split(['?', '#'])
-                .next()
-                .map(str::to_owned);
+            details.url = written_origin(&http.url.to_string());
             details.header_names = http.headers.keys().cloned().collect();
             if let (Some(auth), Some(tokens)) = (&http.auth, &target.tokens) {
                 details.oauth = Some(OAuthDetails {
@@ -314,6 +309,19 @@ pub(crate) fn details(target: Target) -> CliResult<Details> {
         Endpoint::Builtin(_) => {}
     }
     Ok(details)
+}
+
+/// The scheme, host and port of a URL as written in a connector file. Some
+/// servers take their token in the path, so the rest is left out. None for
+/// spellings such as `https:host/path`, which URL parsing also accepts.
+fn written_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let known = ["http", "https"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known));
+    // URL parsing treats `\` like `/`.
+    let host = rest.split(['/', '\\', '?', '#']).next()?;
+    known.then(|| format!("{scheme}://{host}"))
 }
 
 /// Why an operation failed, without advice: whoever shows it knows the
@@ -452,6 +460,25 @@ mod tests {
         assert_eq!(shell_path(Path::new("/a b/it's")), "'/a b/it'\\''s'");
         assert_eq!(shell_path(Path::new("-x")), "'-x'");
         assert_eq!(shell_path(Path::new("")), "''");
+    }
+
+    #[test]
+    fn origins_leave_out_path_and_query() {
+        for (url, expected) in [
+            ("https://example.com", Some("https://example.com")),
+            (
+                "https://example.com:8443/s/x/mcp",
+                Some("https://example.com:8443"),
+            ),
+            ("https://example.com?t=x", Some("https://example.com")),
+            ("https://example.com#x", Some("https://example.com")),
+            ("https://example.com\\x", Some("https://example.com")),
+            ("HTTP://${secret:host}/x", Some("HTTP://${secret:host}")),
+            ("https:example.com/x", None),
+            ("https:example.com/x://y", None),
+        ] {
+            assert_eq!(written_origin(url).as_deref(), expected, "{url}");
+        }
     }
 
     #[test]
