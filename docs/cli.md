@@ -4,8 +4,9 @@ This is the reference for mfleet's command shape. Update it in the same PR as an
 
 ## Conventions
 
-- Each top-level command is a singular noun for one area (`connector`, `skill`, `agent`, `config`). The one exception is `mcp`, which is a mode, not an area.
+- Each top-level command is a singular noun for one area (`connector`, `skill`, `agent`, `config`, `service`). The one exception is `mcp`, which is a mode, not an area.
 - Under a noun come fixed verbs, then arguments: `mfleet <noun> <verb> <args>`. User-defined names, such as connector or tool names, only ever appear as arguments, never as subcommands, so nothing needs to be reserved.
+- `service` covers the ways to run mfleet in the background, and each of them is a noun of its own: `mfleet service gateway <verb>`. A noun may nest once more when it manages things of its own, as in `mfleet service gateway token generate`. The other areas stay flat.
 - Shortcuts such as a top-level `mfleet call` may be added later as aliases. The long form stays canonical.
 
 ## Command tree
@@ -17,13 +18,15 @@ mfleet
 ├── connector
 │   ├── list                              configured connectors
 │   ├── show <name>                       config, where it came from, login state, reachability, tools
-│   │   └── --metadata=<source|prerequisites|full>  read metadata from the file
+│   │   ├── --metadata=<source|prerequisites|full>  read metadata from the file
+│   │   └── --refresh                     refetch a gateway connector's tools
 │   ├── search <query>                    find tools across connectors
 │   │   ├── --limit <N>                   maximum results (default 10)
 │   │   ├── --refresh                     refetch every tool list
 │   │   └── --json                        results and connector problems
 │   ├── call <name> <tool>
 │   │   ├── --help                        description + input schema
+│   │   │   └── --refresh                 refetch a gateway connector's tools
 │   │   ├── '<json>'                      inline payload
 │   │   ├── -                             payload from stdin
 │   │   ├── --access-token <token>        grant for a connector that requires one
@@ -37,6 +40,13 @@ mfleet
 │   ├── logout <name>                     delete the stored OAuth tokens
 │   ├── add <name> …                      (later)
 │   └── remove <name>                     (later)
+├── service
+│   └── gateway
+│       ├── start                         serve this host's connectors to other hosts
+│       │   ├── --listen <addr:port>      default 127.0.0.1:8437
+│       │   └── --trusted-proxy <ip-or-cidr>  proxy whose X-Forwarded-For counts (repeatable)
+│       └── token
+│           └── generate <name>           print a client token and its clients.yml entry
 ├── skill …                               (later)
 ├── agent …                               (later)
 ├── config …                              (later)
@@ -61,17 +71,18 @@ headers:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `type` | yes | `mcp` for an MCP server, or `builtin` for a [built-in connector](#built-in-connectors). |
+| `type` | yes | `mcp` for an MCP server, `builtin` for a [built-in connector](#built-in-connectors), or `gateway` for a connector on [another host](#gateway). |
 | `url` | HTTP only | Streamable HTTP server URL. Use HTTP or HTTPS without a username or password. |
 | `command` | stdio only | Executable name on `PATH` or path to the executable. |
 | `builtin` | built-in only | The name of a built-in connector, such as `example`. |
+| `connector` | gateway only | The connector's name on the gateway. |
 | `args` | no | Stdio only. A list of arguments passed directly to the executable. |
 | `cwd` | no | Stdio only. Working directory, which defaults to the directory you run mfleet from. |
 | `env` | no | Stdio only. A map of names and values that adds to or overrides the inherited environment. |
 | `headers` | no | HTTP only. Headers sent with every request, as a map of name to value. Names ignore case, so each name may appear only once. mfleet sets `Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Protocol-Version`, and `Mcp-Session-Id` itself, so configuring one of them is a config error. |
 | `auth` | no | HTTP only. Set to `oauth` for a server that needs an OAuth login. See [OAuth](#oauth). It cannot be combined with an `Authorization` header, and the `url` must then use HTTPS (plain HTTP only to `localhost` or a loopback address) and contain no references. |
-| `metadata` | no | Any connector. A map with up to two keys, `source` for a single-line string and `prerequisites` for setup instructions that may span several lines. Unknown keys and references are config errors. Use `$$` for a literal `$`. |
-| `require_access_token` | no | Any connector. Set to `true` to require an [access token](#connector-access-tokens) for tool calls. Defaults to `false`. |
+| `metadata` | no | Any connector except `gateway`. A map with up to two keys, `source` for a single-line string and `prerequisites` for setup instructions that may span several lines. Unknown keys and references are config errors. Use `$$` for a literal `$`. |
+| `require_access_token` | no | Any connector except `gateway`. Set to `true` to require an [access token](#connector-access-tokens) for tool calls. Defaults to `false`. |
 
 `connector show` prints `url` and `headers` as written, with references unresolved. For an OAuth client secret it prints only `configured`.
 
@@ -79,7 +90,7 @@ headers:
 
 When metadata is present, `mfleet connector show <name>` lists the available fields near the top. To read a field directly, pass `--metadata=source` or `--metadata=prerequisites`. Each prints the field value on its own. Use `--metadata=full` to print all available fields with labels. The flag requires a value. If there is no requested metadata, the command prints a note on stderr and exits 0.
 
-With `--metadata`, `show` reads only the connector file. It works offline and needs no server executable, secrets file, or stored login.
+With `--metadata`, `show` reads only the connector file. It works offline and needs no server executable, secrets file, or stored login. For a [gateway connector](#gateway) it reads the file on the gateway host.
 
 For connection failures, such as a missing executable, an unusable working directory, or an unreachable or exited server, `call` and `show` append the connector's prerequisites to the error when the field is set.
 
@@ -249,11 +260,114 @@ If a protected call has no usable token for that connector and tool, mfleet exit
 
 The grant file is `<state dir>/access-tokens.yml`, alongside [the OAuth token file](#token-file). It holds a SHA-256 digest of each token, the connector name, the allowed tool names, and the creation and expiry times. It holds no plaintext tokens and needs no sops setup. mfleet removes expired entries when it checks or writes the file. It takes an exclusive lock on `access-tokens.yml.lock` and writes updates to a temporary file with mode 0600 before renaming it into place.
 
+## Gateway
+
+A gateway is an mfleet host that runs connectors for other hosts. The connectors' secrets and OAuth logins stay on the gateway host. See [ADR 0003](adr/0003-gateway.md) for the design.
+
+### Set up a client
+
+A client host names the gateway in `<config dir>/config.yml`:
+
+```yaml
+gateway:
+  host: https://mfleet.example.com
+  token: ${secret:gateway.token}
+```
+
+`host` must use HTTPS, or plain HTTP to `localhost` or a loopback address. It may have a path, but no username, password, query or fragment. `token` must be exactly one `${secret:...}` reference. A literal token is a config error, and the message does not repeat it. Unknown keys in `config.yml` are config errors too.
+
+Each connector on the gateway that this host uses gets a connector file:
+
+```yaml
+# connectors/gmail.yml
+type: gateway
+connector: gmail
+```
+
+`connector` is the name on the gateway, and the file name is the name on this host, so the two may differ. These are the only keys. Anything else, such as `metadata` or `require_access_token`, belongs in the file on the gateway host.
+
+### Commands on a client
+
+| Command | Behaviour for a gateway connector |
+|---|---|
+| `list` | Reads the local file only and does not contact the gateway. |
+| `call` | Runs on the gateway, with the same output, `--json` and exit codes as a local connector. `--access-token` is passed on. The payload may be up to 16 MiB. Results are never cached. |
+| `call <tool> --help` | Prints the tool from the cached list. If the list does not have the tool, mfleet fetches it again. |
+| `show` | Asks the gateway for the connector's details and login state each time. The tool list may come from the cache, and then the heading gives its age. |
+| `show --metadata` | Reads the metadata from the gateway. |
+| `search` | Searches the connector next to the local ones. A gateway that fails is a problem in the output like any other. |
+| `access`, `login`, `logout` | Config error. The message gives the command to run on the gateway host. |
+
+The client caches a gateway connector's tools for a day, input schemas included. `--refresh` on `show`, `call --help` and `search` fetches them again. For local connectors, `show` and `call --help` always fetch the tools, so there `--refresh` changes nothing. While search uses a cached list that is less than a day old, it does not notice that a login on the gateway has expired.
+
+`show` prints header and environment variable names without their values, and the URL without its query, because a value in a connector file may be a literal credential. It never shows a stdio connector's command or arguments.
+
+Errors name the connector as this host knows it. A command that must be run on the gateway host says so and uses the connector's name there:
+
+```
+error: connector "inbox" needs authorization
+  run on the gateway host: mfleet connector login mail
+```
+
+In `search`, the reason for such a problem starts with `on the gateway:`. With `--json`, `fix` holds only the command, so check the reason for the host.
+
+### Run a gateway
+
+`mfleet service gateway start` serves the connectors in this host's config directory. Edits to connector files, secrets and `clients.yml` apply to the next request. A connector that has `type: gateway` itself is refused with a config error.
+
+The gateway speaks plain HTTP and listens on `127.0.0.1:8437` unless you pass `--listen`. Put a reverse proxy that terminates TLS in front of it. The proxy should limit how long a client may take to send its headers, because the gateway does not, and it must allow responses that take up to 180 seconds, because a tool may run for 120.
+
+SIGINT, SIGTERM and SIGHUP stop the gateway. It stops running connectors, including their stdio processes, and exits 0. A second signal kills stdio processes without a grace period.
+
+The gateway writes one line per request to stderr. It logs no arguments, results or tokens.
+
+```
+2026-12-29T10:00:00.000Z client="laptop" operation=call connector="gmail" outcome=ok duration_ms=412
+2026-12-29T10:00:05.000Z client="laptop" peer=127.0.0.1 outcome=rejected reason="address 192.0.2.99 is not in allowed_ips" duration_ms=0
+```
+
+mfleet redacts [secrets](#secrets-file) from tool lists, results and errors on the gateway before it sends them. It cannot recognise a credential written directly into a connector file. `show` never sends one, but a server that quotes such a value in its output exposes it to the client. Use `${secret:...}` references on a gateway.
+
+### Clients
+
+`<config dir>/clients.yml` on the gateway host lists who may use it:
+
+```yaml
+clients:
+  - name: laptop
+    token_hash: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    expires_at: 2027-06-30T00:00:00Z
+    allowed_ips: [192.0.2.10, 198.51.100.0/24]
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | The client's name in the log. It must be unique. |
+| `token_hash` | yes | The SHA-256 of the client's token, as 64 lowercase hex digits. It must be unique. |
+| `expires_at` | no | When the token stops working, as an RFC 3339 time. Without it, the token does not expire. |
+| `allowed_ips` | yes | At least one IP address or CIDR range that the client connects from. |
+
+`mfleet service gateway token generate <name>` prints a new token and an entry with its hash. It saves neither. Put the token in the client's secrets file, replace the example address, and add the entry to `clients.yml`.
+
+The gateway reads `clients.yml` on every request, so removing an entry revokes its token at once. If the file is missing or any entry is invalid, the gateway rejects every request and logs the reason. A client that is rejected gets the same HTTP 401 whether its token is unknown, its entry has expired or its address is not allowed. The log says which.
+
+Any client in the file can use any connector on the gateway. To limit calls to a connector, set [`require_access_token`](#connector-access-tokens) in its file on the gateway host. The gateway checks the token before it contacts the connector's server.
+
+### Behind a reverse proxy
+
+Behind a proxy, every connection comes from the proxy's address. Pass `--trusted-proxy` with that address, or a CIDR range, to use the `X-Forwarded-For` header that the proxy sets:
+
+```sh
+mfleet service gateway start --trusted-proxy 127.0.0.1
+```
+
+The client's address is then the first one from the right that is not a trusted proxy. The gateway rejects a request from a trusted proxy if the header is malformed or names only trusted proxies. If a trusted proxy sends no header, its own address counts. The gateway ignores the header from any other peer.
+
 ## Search connector tools
 
 Run `mfleet connector search "create issue"` to search configured connectors. Search matches words in tool names and full descriptions without regard to case. Underscores, hyphens, and camelCase separate name words. An exact tool name ranks first. Other matches give more weight to rarer words, words in names, and complete words. Prefixes of at least three characters can match, so `issue` also finds `list_issues`. Search ignores common words such as `a` and `the` when scoring. Each result shows the connector, tool name, and the first sentence of the description, cut to 120 characters with `…` if longer; `--json` has the first line of the description uncut. `connector show` and `connector call <name> <tool> --help` print the whole description. `--limit N` defaults to 10 and limits matches only.
 
-MCP tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. Built-in connectors list their tools on every search and are never cached. A change to the resolved URL or configured headers invalidates the entry. For stdio, the command, arguments, working directory, and environment variable names make up the cache key. Environment values and OAuth access tokens are excluded. The cache stores redacted tool names and descriptions and an endpoint fingerprint, never a token. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools, for OAuth connectors too.
+MCP tool lists are cached per connector for one day in `$MFLEET_CACHE_DIR`, else `$XDG_CACHE_HOME/mfleet`, else `~/.cache/mfleet`. Search fetches missing or expired lists in parallel, with a 30-second timeout per connector. `--refresh` requests every list again. Built-in connectors list their tools on every search and are never cached. For [gateway connectors](#gateway) the cache also holds the input schemas, and a change to the gateway or to `connector` invalidates the entry. A change to the resolved URL or configured headers invalidates the entry. For stdio, the command, arguments, working directory, and environment variable names make up the cache key. Environment values and OAuth access tokens are excluded. The cache stores redacted tool names and descriptions and an endpoint fingerprint, never a token. `connector show` and `connector call <name> <tool> --help` also update the cache when they fetch tools, for OAuth connectors too.
 
 An HTTP connection failure reads `could not connect to <URL>: <cause>`, for example `could not connect to https://example.com/mcp: error sending request (connection refused)`. The URL has no credentials, query or fragment, and the cause has no library type names. `show` and `call` print the same message.
 
@@ -279,9 +393,11 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 |---|---|
 | 0 | Success |
 | 1 | The tool or operation reported an error, such as an MCP result with `isError: true` or `connector access` finding no tools that match the filters |
-| 2 | Usage error: bad arguments, an invalid payload, or `connector access` without terminal stdin and stdout |
-| 3 | Config error: unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
-| 4 | Connector unreachable, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
+| 2 | Usage error: bad arguments, an invalid payload, a payload over 16 MiB for a gateway connector, or `connector access` without terminal stdin and stdout |
+| 3 | Config error: a gateway that rejects this client, an invalid `config.yml`, a connector the gateway does not have, `access`, `login` or `logout` for a gateway connector, unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
+| 4 | Connector or gateway unreachable, an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
 | 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An HTTP 403 with an `insufficient_scope` challenge means the login lacks a scope the tool needs; the message lists the scopes the server accepts and, for an OAuth connector, says to check `auth.oauth.scopes` and log in again. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
 
-Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits.
+Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits. `mfleet service gateway start` exits 0 after any of these signals, because that is how a service is stopped.
+
+A gateway connector's failures use the code that the same failure has for a local connector.

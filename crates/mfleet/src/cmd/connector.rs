@@ -1,10 +1,11 @@
 mod access;
+mod gateway;
 mod search;
 
 use std::{
     future::Future,
     io::{self, IsTerminal, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{self, ExitCode, Stdio},
     time::{Duration, SystemTime},
 };
@@ -14,20 +15,25 @@ use clap::{CommandFactory, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use mfleet_connectors::{
-    Connector, ConnectorMetadata, Endpoint, HttpEndpoint,
-    cache::{ToolCache, ToolSummary},
-    mcp::{
-        CallToolResult, ContentBlock, JsonObject, McpClient, ServerUnavailable, Shutdown,
-        StdioConfigError, Tool,
-    },
-    oauth::{self, Login, LoginRequired, LoginState, Redirect, TokenStore},
+    Connector, ConnectorMetadata, Endpoint, HttpEndpoint, Transport,
+    cache::ToolSummary,
+    mcp::{CallToolResult, ContentBlock, JsonObject, Shutdown, Tool},
+    oauth::{Login, LoginState, Redirect, TokenStore},
 };
-use mfleet_secrets::{MissingSecret, Secrets};
+use mfleet_secrets::Secrets;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::mpsc,
-    time::{Instant, timeout},
+    time::timeout,
+};
+
+use crate::{
+    gateway::client::Remote,
+    operations::{
+        self, Fault, FaultKind, Target, config_dir, connect, connector_failure, resolve_target,
+        run_async,
+    },
 };
 
 use super::{CliResult, Failure, ResultExt};
@@ -42,6 +48,9 @@ pub enum Command {
         /// Read metadata from the file without connecting.
         #[arg(long, value_enum)]
         metadata: Option<MetadataField>,
+        /// Refetch a gateway connector's tools even if cached.
+        #[arg(long)]
+        refresh: bool,
     },
     /// Search tools across configured connectors.
     Search {
@@ -99,6 +108,9 @@ pub enum Command {
         /// Print the MCP result as JSON.
         #[arg(long)]
         json: bool,
+        /// With --help, refetch a gateway connector's tools even if cached.
+        #[arg(long, requires = "help")]
+        refresh: bool,
         /// Show help for the selected tool.
         #[arg(short, long)]
         help: bool,
@@ -164,23 +176,34 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
         Command::Show {
             name,
             metadata: Some(field),
+            ..
         } => {
-            let connector = read_connector(&config_dir()?, &name)?;
+            let config = config_dir()?;
+            let connector = read_connector(&config, &name)?;
+            if let Transport::Gateway(_) = connector.transport {
+                let secrets = Secrets::from_config_dir(&config);
+                let remote = Remote::open(&config, &secrets, &name, connector, None)?;
+                let metadata = run_async(remote.metadata())
+                    .map_err(|failure| gateway::explain(&remote, failure))?;
+                return show_metadata(&name, &metadata, field);
+            }
             show_metadata(&name, &connector.metadata, field)
         }
         Command::Show {
             name,
             metadata: None,
-        } => {
-            let mut target = load(&name)?;
-            target.run(show)
-        }
+            refresh,
+        } => match open(&name, None)? {
+            Source::Local(mut target) => target.run(show),
+            Source::Gateway(remote) => run_async(gateway::show(&remote, refresh))
+                .map_err(|failure| gateway::explain(&remote, failure)),
+        },
         Command::Login { name } => {
-            let target = load(&name)?;
+            let target = load_local(&name, "login")?;
             run_async(login(&target))
         }
         Command::Logout { name } => {
-            let target = load(&name)?;
+            let target = load_local(&name, "logout")?;
             let (_, tokens) = oauth_target(&target)?;
             let removed = tokens.logout().code(Failure::Operation)?;
             let mut stdout = io::stdout().lock();
@@ -213,14 +236,17 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             tool: Some(tool),
             help: true,
             access_token,
+            refresh,
             ..
-        } => {
-            let mut target = load(&name)?;
-            if let Some(token) = access_token {
-                target.endpoint.redact_secret(token);
-            }
-            target.run(async |target, shutdown| help_for_tool(target, &tool, shutdown).await)
-        }
+        } => match open(&name, access_token)? {
+            Source::Local(mut target) => target.run(async |target, shutdown| {
+                let tools = operations::tools(target, shutdown).await?;
+                cache_tools(target, &tools);
+                print_tool_help(tools, &tool)
+            }),
+            Source::Gateway(remote) => run_async(gateway::tool_help(&remote, &tool, refresh))
+                .map_err(|failure| gateway::explain(&remote, failure)),
+        },
         Command::Call { help: true, .. } => {
             let mut cli = crate::Cli::command();
             cli.build();
@@ -238,6 +264,7 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             access_token,
             json,
             help: false,
+            ..
         } => {
             let loaded = config_dir().and_then(|config| {
                 read_connector(&config, &name).map(|connector| (config, connector))
@@ -247,20 +274,21 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             if let Ok((_, connector)) = &loaded
                 && connector.require_access_token
             {
-                access::authorize(&name, &tool, access_token.as_deref())?;
+                operations::authorize(&name, &tool, access_token.as_deref())
+                    .map_err(|failure| explain(&name, &connector.metadata, failure))?;
             }
             let args = parse_payload(payload).code(Failure::Usage)?;
             let (config, connector) = loaded?;
-            let mut target = resolve_target(
-                &config,
-                &Secrets::from_config_dir(&config),
-                &name,
-                connector,
-            )?;
-            if let Some(token) = access_token {
-                target.endpoint.redact_secret(token);
+            let secrets = Secrets::from_config_dir(&config);
+            match open_source(&config, &secrets, &name, connector, access_token)? {
+                Source::Local(mut target) => target.run(async |target, shutdown| {
+                    let result = operations::call(target, tool, args, shutdown).await?;
+                    print_result(&result, json)
+                }),
+                Source::Gateway(remote) => run_async(remote.call(tool, args))
+                    .and_then(|result| print_result(&result, json))
+                    .map_err(|failure| gateway::explain(&remote, failure)),
             }
-            target.run(async |target, shutdown| call(target, tool, args, json, shutdown).await)
         }
         Command::Call { .. } => Err((
             Failure::Usage,
@@ -269,27 +297,36 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
     }
 }
 
-fn config_dir() -> CliResult<PathBuf> {
-    mfleet_config::config_dir().ok_or_else(|| {
-        (
-            Failure::Config,
-            anyhow!("could not resolve the config directory; set MFLEET_CONFIG_DIR"),
-        )
-    })
+/// Where a connector's operations run.
+enum Source {
+    Local(Box<Target>),
+    Gateway(Box<Remote>),
 }
 
-/// A loaded connector together with its resolved endpoint.
-struct Target {
-    name: String,
-    path: PathBuf,
-    metadata: ConnectorMetadata,
-    require_access_token: bool,
-    endpoint: Endpoint,
-    /// Set when the connector uses OAuth.
-    tokens: Option<TokenStore>,
-    /// Keyed on the endpoint as resolved, before an OAuth access token joins
-    /// its headers: the token changes on every refresh and must not change the key.
-    cache: Option<ToolCache>,
+fn open(name: &str, access_token: Option<String>) -> CliResult<Source> {
+    let config_dir = config_dir()?;
+    let connector = read_connector(&config_dir, name)?;
+    // Decrypts the secrets file only if the connector references a secret.
+    let secrets = Secrets::from_config_dir(&config_dir);
+    open_source(&config_dir, &secrets, name, connector, access_token)
+}
+
+fn open_source(
+    config_dir: &Path,
+    secrets: &Secrets,
+    name: &str,
+    connector: Connector,
+    access_token: Option<String>,
+) -> CliResult<Source> {
+    if let Transport::Gateway(_) = connector.transport {
+        return Remote::open(config_dir, secrets, name, connector, access_token)
+            .map(|remote| Source::Gateway(Box::new(remote)));
+    }
+    let mut target = resolve_target(config_dir, secrets, name, connector)?;
+    if let Some(token) = access_token {
+        target.endpoint.redact_secret(token);
+    }
+    Ok(Source::Local(Box::new(target)))
 }
 
 fn oauth_target(target: &Target) -> CliResult<(&HttpEndpoint, &TokenStore)> {
@@ -312,47 +349,30 @@ fn oauth_target(target: &Target) -> CliResult<(&HttpEndpoint, &TokenStore)> {
     ))
 }
 
-/// Opens the token store, checking first that tokens can be encrypted.
-fn open_tokens(config_dir: &Path, name: &str, url: &url::Url) -> Result<TokenStore> {
-    let recipients = mfleet_secrets::age_recipients(config_dir)?;
-    let state_dir = state_dir()?;
-    Ok(TokenStore::new(&state_dir, name, url, recipients))
-}
-
-fn state_dir() -> Result<PathBuf> {
-    mfleet_config::state_dir()
-        .context("could not resolve the state directory; set MFLEET_STATE_DIR")
-}
-
-/// Maps connector errors to exit codes and adds the login hint when needed.
-fn connector_failure(name: &str, error: anyhow::Error) -> (Failure, anyhow::Error) {
-    if let Some(scope) = error.downcast_ref::<mfleet_connectors::mcp::InsufficientScope>() {
-        let hint = if scope.oauth {
-            format!(
-                "\n  Check: auth.oauth.scopes in the connector file, then run: mfleet connector login {name}"
-            )
-        } else {
-            String::new()
-        };
-        (Failure::Authorization, anyhow!("{error:#}{hint}"))
-    } else if error.downcast_ref::<LoginRequired>().is_some() {
-        (
-            Failure::Authorization,
-            anyhow!("connector {name:?} needs authorization\n  run: mfleet connector login {name}"),
-        )
-    } else if error.downcast_ref::<StdioConfigError>().is_some() {
-        (Failure::Config, error)
-    } else {
-        (Failure::Connection, error)
-    }
-}
-
-fn load(name: &str) -> CliResult<Target> {
+/// Loads a connector for a command that works only where the connector runs.
+fn load_local(name: &str, command: &str) -> CliResult<Target> {
     let config_dir = config_dir()?;
     let connector = read_connector(&config_dir, name)?;
-    // Decrypts the secrets file only if the connector references a secret.
-    let secrets = Secrets::from_config_dir(&config_dir);
-    resolve_target(&config_dir, &secrets, name, connector)
+    refuse_gateway(name, &connector, command)?;
+    resolve_target(
+        &config_dir,
+        &Secrets::from_config_dir(&config_dir),
+        name,
+        connector,
+    )
+}
+
+fn refuse_gateway(name: &str, connector: &Connector, command: &str) -> CliResult<()> {
+    let Transport::Gateway(gateway) = &connector.transport else {
+        return Ok(());
+    };
+    Err((
+        Failure::Config,
+        anyhow!(
+            "connector {name:?} runs on the mfleet gateway, where its logins and grants are kept\n  run on the gateway host: mfleet connector {command} {}",
+            shell_arg(&gateway.connector)
+        ),
+    ))
 }
 
 fn list_exit_code(valid: usize, problems: usize) -> ExitCode {
@@ -380,51 +400,6 @@ fn read_connector(config_dir: &Path, name: &str) -> CliResult<Connector> {
     ))
 }
 
-fn load_target(config_dir: &Path, secrets: &Secrets, name: &str) -> CliResult<Option<Target>> {
-    mfleet_connectors::load(config_dir, name)
-        .code(Failure::Config)?
-        .map(|connector| resolve_target(config_dir, secrets, name, connector))
-        .transpose()
-}
-
-fn resolve_target(
-    config_dir: &Path,
-    secrets: &Secrets,
-    name: &str,
-    mut connector: Connector,
-) -> CliResult<Target> {
-    let path = connector.path.clone();
-    let metadata = std::mem::take(&mut connector.metadata);
-    let require_access_token = connector.require_access_token;
-    let endpoint = connector.resolve(|key| secrets.get(key)).map_err(|error| {
-        if error.is::<MissingSecret>() {
-            let fix = SecretsFix {
-                message: format!("{error:#}"),
-                command: format!("sops {}", shell_path(secrets.path())),
-            };
-            (Failure::Config, fix.into())
-        } else {
-            (Failure::Config, error)
-        }
-    })?;
-    let tokens = match &endpoint {
-        Endpoint::Http(endpoint) if endpoint.config.auth.is_some() => {
-            Some(open_tokens(config_dir, name, &endpoint.url).code(Failure::Config)?)
-        }
-        _ => None,
-    };
-    let cache = mfleet_config::cache_dir().and_then(|dir| ToolCache::new(&dir, name, &endpoint));
-    Ok(Target {
-        name: name.to_owned(),
-        path,
-        metadata,
-        require_access_token,
-        endpoint,
-        tokens,
-        cache,
-    })
-}
-
 impl Target {
     fn run(
         &mut self,
@@ -435,45 +410,81 @@ impl Target {
         } else {
             run_async(operation(self, Shutdown::default()))
         };
-        result.map_err(|(kind, error)| {
-            let error = match prerequisites_for(&self.metadata, &error) {
-                Some(text) => {
-                    let mut message = format!("{error:#}\n  Prerequisites:");
-                    for line in text.trim_end_matches(['\r', '\n']).lines() {
-                        message.push_str("\n  ");
-                        message.push_str(line);
-                    }
-                    anyhow!(message)
-                }
-                None => error,
-            };
-            (kind, error)
-        })
-    }
-
-    fn is_stdio(&self) -> bool {
-        matches!(self.endpoint, Endpoint::Stdio(_))
-    }
-
-    fn cache_tools(&self, tools: &[Tool]) {
-        let Some(cache) = &self.cache else {
-            return;
-        };
-        let summaries: Vec<_> = tools.iter().map(ToolSummary::from).collect();
-        if let Err(error) = cache.write(&summaries, SystemTime::now()) {
-            eprintln!("warning: connector {:?}: {error:#}", self.name);
-        }
+        result.map_err(|failure| explain(&self.name, &self.metadata, failure))
     }
 }
 
-fn prerequisites_for<'a>(
-    metadata: &'a ConnectorMetadata,
-    error: &anyhow::Error,
-) -> Option<&'a str> {
-    if error.is::<StdioConfigError>() || error.is::<ServerUnavailable>() {
-        metadata.prerequisites.as_deref()
-    } else {
-        None
+fn cache_tools(target: &Target, tools: &[Tool]) {
+    let Some(cache) = &target.cache else {
+        return;
+    };
+    let summaries: Vec<_> = tools.iter().map(ToolSummary::from).collect();
+    if let Err(error) = cache.write(&summaries, SystemTime::now()) {
+        eprintln!("warning: connector {:?}: {error:#}", target.name);
+    }
+}
+
+/// Adds advice to the failure of an operation that ran on this host.
+fn explain(
+    name: &str,
+    metadata: &ConnectorMetadata,
+    (failure, error): (Failure, anyhow::Error),
+) -> (Failure, anyhow::Error) {
+    let fault = Fault::classify(failure, &error, metadata);
+    let plain = matches!(
+        fault.kind,
+        FaultKind::Operation | FaultKind::Usage | FaultKind::Config | FaultKind::Connection
+    );
+    if plain && fault.prerequisites.is_none() {
+        // main looks for a closed stdout in the original error.
+        return (failure, error);
+    }
+    (failure, anyhow!(advise(&fault, name, None)))
+}
+
+const WAIT_FOR_ACCESS_TOKEN: &str = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token.";
+
+/// Describes a fault with what repairs it. `name` is the connector's name on
+/// this host, and `gateway` its name on the gateway if it runs there, in
+/// which case the repair belongs on the gateway host.
+fn advise(fault: &Fault, name: &str, gateway: Option<&str>) -> String {
+    let there = gateway.unwrap_or(name);
+    let on = gateway.map_or("", |_| " on the gateway host");
+    let message = &fault.message;
+    match fault.kind {
+        FaultKind::LoginRequired => format!(
+            "connector {name:?} needs authorization\n  run{on}: mfleet connector login {there}"
+        ),
+        FaultKind::InsufficientScope => message.clone(),
+        FaultKind::InsufficientOauthScope => format!(
+            "{message}\n  Check{on}: auth.oauth.scopes in the connector file, then run: mfleet connector login {there}"
+        ),
+        FaultKind::AccessTokenRequired | FaultKind::ToolNotAllowed => {
+            let reason = if fault.kind == FaultKind::ToolNotAllowed {
+                format!("The access token for {name} does not allow this tool.")
+            } else {
+                format!("{name} needs an access token from the user.")
+            };
+            format!(
+                "{reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with `mfleet connector access {}`{on}.",
+                shell_arg(there)
+            )
+        }
+        _ => {
+            let place = gateway.map_or("", |_| "on the gateway: ");
+            let mut text = format!("{place}{message}");
+            if let Some(command) = &fault.command {
+                text.push_str(&format!("\n  run{on}: {command}"));
+            }
+            if let Some(prerequisites) = &fault.prerequisites {
+                text.push_str(&format!("\n  Prerequisites{on}:"));
+                for line in prerequisites.trim_end_matches(['\r', '\n']).lines() {
+                    text.push_str("\n  ");
+                    text.push_str(line);
+                }
+            }
+            text
+        }
     }
 }
 
@@ -486,38 +497,7 @@ fn metadata_command(name: &str, field: &str) -> String {
     }
 }
 
-/// A secret that is missing from the secrets file, with the command that
-/// opens the file for editing. Search shows the command as the fix.
-#[derive(Debug)]
-struct SecretsFix {
-    message: String,
-    command: String,
-}
-
-impl std::fmt::Display for SecretsFix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}\n  run: {}", self.message, self.command)
-    }
-}
-
-impl std::error::Error for SecretsFix {}
-
-/// A path as one shell word, quoted only when it needs to be.
-fn shell_path(path: &Path) -> String {
-    let text = path.display().to_string();
-    let plain = !text.is_empty()
-        && !text.starts_with('-')
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
-    if plain {
-        text
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
-}
-
-fn shell_arg(name: &str) -> String {
+pub(crate) fn shell_arg(name: &str) -> String {
     if name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -578,17 +558,8 @@ fn write_metadata(out: &mut impl Write, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn run_async<T>(operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("could not start the async runtime")
-        .code(Failure::Operation)?;
-    runtime.block_on(operation)
-}
-
 #[cfg(unix)]
-fn shutdown_signals() -> io::Result<impl AsyncFnMut() -> io::Result<u8>> {
+pub(crate) fn shutdown_signals() -> io::Result<impl AsyncFnMut() -> io::Result<u8>> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -605,7 +576,7 @@ fn shutdown_signals() -> io::Result<impl AsyncFnMut() -> io::Result<u8>> {
 }
 
 #[cfg(not(unix))]
-fn shutdown_signals() -> io::Result<impl AsyncFnMut() -> io::Result<u8>> {
+pub(crate) fn shutdown_signals() -> io::Result<impl AsyncFnMut() -> io::Result<u8>> {
     Ok(async || tokio::signal::ctrl_c().await.map(|()| 130))
 }
 
@@ -638,36 +609,6 @@ fn run_interruptible<F: Future<Output = CliResult<ExitCode>>>(
     })
 }
 
-/// McpClient redacts secret values, OAuth tokens included, from errors and replies.
-async fn connect(
-    target: &mut Target,
-    shutdown: Shutdown,
-    deadline: Option<Instant>,
-) -> CliResult<McpClient> {
-    let result = match &mut target.endpoint {
-        Endpoint::Http(endpoint) => {
-            if let Some(tokens) = &target.tokens {
-                oauth::authorize(endpoint, tokens)
-                    .await
-                    .map_err(|error| connector_failure(&target.name, error))?;
-            }
-            McpClient::connect(endpoint).await
-        }
-        Endpoint::Stdio(endpoint) => {
-            let path = state_dir()
-                .code(Failure::Config)?
-                .join("logs")
-                .join(format!("{}.log", target.name));
-            McpClient::connect_stdio(endpoint, &path, shutdown, deadline).await
-        }
-        Endpoint::Builtin(endpoint) => Ok(McpClient::connect_builtin(
-            endpoint,
-            mfleet_config::state_dir().as_deref(),
-        )),
-    };
-    result.map_err(|error| connector_failure(&target.name, error))
-}
-
 fn parse_payload(mut payload: String) -> Result<JsonObject> {
     if payload == "-" {
         payload.clear();
@@ -682,6 +623,15 @@ fn parse_payload(mut payload: String) -> Result<JsonObject> {
     Ok(object)
 }
 
+fn metadata_fields(metadata: &ConnectorMetadata) -> Option<&'static str> {
+    match (&metadata.source, &metadata.prerequisites) {
+        (Some(_), Some(_)) => Some("source, prerequisites"),
+        (Some(_), None) => Some("source"),
+        (None, Some(_)) => Some("prerequisites"),
+        (None, None) => None,
+    }
+}
+
 async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "File: {}", target.path.display()).code(Failure::Operation)?;
@@ -693,13 +643,7 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     if target.require_access_token {
         writeln!(stdout, "Tool calls require an access token.").code(Failure::Operation)?;
     }
-    let fields = match (&target.metadata.source, &target.metadata.prerequisites) {
-        (Some(_), Some(_)) => "source, prerequisites",
-        (Some(_), None) => "source",
-        (None, Some(_)) => "prerequisites",
-        (None, None) => "",
-    };
-    if !fields.is_empty() {
+    if let Some(fields) = metadata_fields(&target.metadata) {
         let command = metadata_command(&target.name, "full");
         writeln!(stdout, "Metadata: {fields} ({command})").code(Failure::Operation)?;
     }
@@ -778,36 +722,30 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
     }
     let client = client?;
     let tools = client.list_tools().await;
-    let tools = client
-        .finish(tools)
-        .await
-        .map_err(|error| connector_failure(&target.name, error))?;
-    target.cache_tools(&tools);
+    let tools = client.finish(tools).await.map_err(connector_failure)?;
+    cache_tools(target, &tools);
 
     writeln!(stdout, "Tools:").code(Failure::Operation)?;
+    write_tools(&mut stdout, &tools).code(Failure::Operation)?;
+    stdout.flush().code(Failure::Operation)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_tools(out: &mut impl Write, tools: &[Tool]) -> io::Result<()> {
     for tool in tools {
         let summary = tool
             .description
             .as_deref()
             .and_then(|description| description.lines().next());
         match summary {
-            Some(summary) if !summary.is_empty() => writeln!(stdout, "  {}  {summary}", tool.name),
-            _ => writeln!(stdout, "  {}", tool.name),
-        }
-        .code(Failure::Operation)?;
+            Some(summary) if !summary.is_empty() => writeln!(out, "  {}  {summary}", tool.name),
+            _ => writeln!(out, "  {}", tool.name),
+        }?;
     }
-    stdout.flush().code(Failure::Operation)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-async fn help_for_tool(target: &mut Target, name: &str, shutdown: Shutdown) -> CliResult<ExitCode> {
-    let client = connect(target, shutdown, None).await?;
-    let tools = client.list_tools().await;
-    let tools = client
-        .finish(tools)
-        .await
-        .map_err(|error| connector_failure(&target.name, error))?;
-    target.cache_tools(&tools);
+fn print_tool_help(tools: Vec<Tool>, name: &str) -> CliResult<ExitCode> {
     let tool = tools
         .into_iter()
         .find(|tool| tool.name == name)
@@ -825,20 +763,8 @@ async fn help_for_tool(target: &mut Target, name: &str, shutdown: Shutdown) -> C
     Ok(ExitCode::SUCCESS)
 }
 
-async fn call(
-    target: &mut Target,
-    tool: String,
-    args: JsonObject,
-    json: bool,
-    shutdown: Shutdown,
-) -> CliResult<ExitCode> {
-    let client = connect(target, shutdown, None).await?;
-    let result = client.call_tool(tool, args).await;
-    let result = client
-        .finish(result)
-        .await
-        .map_err(|error| connector_failure(&target.name, error))?;
-    write_result(&result, json).code(Failure::Operation)?;
+fn print_result(result: &CallToolResult, json: bool) -> CliResult<ExitCode> {
+    write_result(result, json).code(Failure::Operation)?;
     Ok(if result.is_error == Some(true) {
         ExitCode::FAILURE
     } else {
@@ -1057,18 +983,5 @@ mod tests {
         assert_eq!(super::list_exit_code(1, 0), std::process::ExitCode::SUCCESS);
         assert_eq!(super::list_exit_code(1, 1), std::process::ExitCode::SUCCESS);
         assert_eq!(super::list_exit_code(0, 1), std::process::ExitCode::from(3));
-    }
-
-    use super::*;
-
-    #[test]
-    fn shell_path_quotes_only_when_needed() {
-        assert_eq!(
-            shell_path(Path::new("/home/a/.config/mfleet/secrets.sops.yml")),
-            "/home/a/.config/mfleet/secrets.sops.yml"
-        );
-        assert_eq!(shell_path(Path::new("/a b/it's")), "'/a b/it'\\''s'");
-        assert_eq!(shell_path(Path::new("-x")), "'-x'");
-        assert_eq!(shell_path(Path::new("")), "''");
     }
 }

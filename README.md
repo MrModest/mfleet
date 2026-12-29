@@ -1,6 +1,6 @@
 # mfleet
 
-mfleet gives people and AI agents one shell interface for finding and calling tools across Model Context Protocol (MCP) servers. Configure each server as a connector once, then use the same commands from any agent harness that can run shell commands. mfleet also supports connectors compiled into the binary.
+mfleet gives people and AI agents one shell interface for finding and calling tools across Model Context Protocol (MCP) servers. Configure each server as a connector once, then use the same commands from any agent harness that can run shell commands. mfleet also supports connectors compiled into the binary, and a gateway that runs connectors for other hosts.
 
 ## Install
 
@@ -18,7 +18,7 @@ mfleet uses the first nonempty environment variable in each row, then falls back
 
 | Directory | Override | XDG fallback | Home fallback | Contents |
 | --- | --- | --- | --- | --- |
-| Config | `MFLEET_CONFIG_DIR` | `$XDG_CONFIG_HOME/mfleet` | `~/.config/mfleet` | Connector YAML and encrypted secrets |
+| Config | `MFLEET_CONFIG_DIR` | `$XDG_CONFIG_HOME/mfleet` | `~/.config/mfleet` | Connector YAML, encrypted secrets, `config.yml`, and a gateway's `clients.yml` |
 | State | `MFLEET_STATE_DIR` | `$XDG_STATE_HOME/mfleet` | `~/.local/state/mfleet` | OAuth tokens, connector access grants, and stdio server logs |
 | Cache | `MFLEET_CACHE_DIR` | `$XDG_CACHE_HOME/mfleet` | `~/.cache/mfleet` | Cached MCP tool lists |
 
@@ -77,6 +77,23 @@ builtin: example
 
 The `example` connector is a Rust module in `mfleet-connectors`. Save this file to try the commands below without a separate server or credentials.
 
+**On another host**
+
+```yaml
+# config.yml
+gateway:
+  host: https://mfleet.example.com
+  token: ${secret:gateway.token}
+```
+
+```yaml
+# connectors/gmail.yml
+type: gateway
+connector: gmail
+```
+
+This connector runs on the host that `config.yml` names, which keeps its credentials. That host runs `mfleet service gateway start` behind a reverse proxy with TLS. Run `mfleet service gateway token generate <name>` to get a token for a client and its entry for the gateway's `clients.yml`. See [Gateway](docs/cli.md#gateway) for the setup.
+
 ## Use it
 
 Run `mfleet connector list` to see configured connectors and `mfleet connector show demo` to inspect the demo connector and its tools. List reports config problems. Search also reports discovery problems, with a reason and a fix command when one is available.
@@ -105,7 +122,7 @@ See the [CLI reference](docs/cli.md) for all commands, flags, and output formats
 | 0 | Success. List and search can succeed while reporting some connector problems. |
 | 1 | The tool or operation reported an error. |
 | 2 | Invalid usage, such as a bad JSON payload or a grant request outside a terminal. |
-| 3 | Configuration error, such as an unknown connector or an unreadable secret. |
+| 3 | Configuration error, such as an unknown connector, an unreadable secret, or a gateway that rejects this client. |
 | 4 | Connection, protocol, or connector failure. |
 | 5 | Authorization required, such as an OAuth login or a connector access grant. |
 

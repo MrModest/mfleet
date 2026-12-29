@@ -5,6 +5,9 @@
 //! `atok-<n>` and `rtok-<n>`; every refresh rotates both. Tests log in through
 //! the pasted-redirect path, so no browser is involved.
 
+#[allow(dead_code)] // The gateway tests use the rest.
+mod support;
+
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -1247,4 +1250,74 @@ async fn show_and_call_help_refresh_the_cache_that_search_reads() {
     let report = report(&output);
     assert_eq!(report["results"][0]["tool"], "echo");
     assert_eq!(report["problems"], json!([]));
+}
+
+/// Two connectors, two clients, four calls at once, and every token is due
+/// for a refresh. Each refresh rotates the refresh token, so a call that
+/// used a stale one would fail.
+#[tokio::test]
+async fn a_gateway_refreshes_two_logins_for_parallel_calls() {
+    let mut host = serve("auth: oauth\n").await;
+    let other = serve("auth: oauth\n").await;
+    if !write_secrets(host.config.path(), "unused: x\n") {
+        return;
+    }
+    fs::copy(
+        other.config.path().join("connectors/test.yml"),
+        host.config.path().join("connectors/other.yml"),
+    )
+    .unwrap();
+    for auth in [&host.auth, &other.auth] {
+        auth.lock().unwrap().expires_in = 0;
+    }
+    login(&host, 0).await;
+    let first = std::mem::replace(&mut host.auth, other.auth.clone());
+    login_as(&host, "other", 0).await;
+
+    support::write_clients(
+        host.config.path(),
+        &[
+            support::client_entry("a", "token-a"),
+            support::client_entry("b", "token-b"),
+        ],
+    );
+    let mut command = support::mfleet(host.config.path(), host.state.path(), host.cache.path());
+    command.current_dir(host.state.path());
+    let gateway = support::Gateway::start(command, &[]).await;
+    let clients = ["token-a", "token-b"].map(|token| {
+        let client = support::ClientHost::new(&gateway.address, token).unwrap();
+        client.gateway_connector("test", "test");
+        client.gateway_connector("other", "other");
+        client
+    });
+    let call = async |client: usize, name: &str| {
+        let output = clients[client]
+            .run(&["call", name, "echo", PAYLOAD], 0)
+            .await;
+        assert_eq!(text(&output.stdout), "hi\n");
+        assert_no_token(&output);
+    };
+    tokio::join!(
+        call(0, "test"),
+        call(0, "other"),
+        call(1, "test"),
+        call(1, "other")
+    );
+    for auth in [&first, &host.auth] {
+        let seen = auth.lock().unwrap().refresh_tokens_seen.clone();
+        assert!(seen.len() >= 2, "{seen:?}");
+    }
+
+    // The client sees the login state, and that a login belongs elsewhere.
+    let show = clients[0].run(&["show", "test"], 0).await;
+    assert!(text(&show.stdout).contains("Auth: oauth"), "{show:?}");
+    first.lock().unwrap().refresh_mode = RefreshMode::Reject;
+    let output = clients[0].run(&["call", "test", "echo", PAYLOAD], 5).await;
+    assert_no_token(&output);
+    assert!(
+        text(&output.stderr).ends_with("run on the gateway host: mfleet connector login test\n"),
+        "{output:?}"
+    );
+    let log = gateway.logged("outcome=login_required").await;
+    assert!(!log.contains("tok-"), "{log}");
 }

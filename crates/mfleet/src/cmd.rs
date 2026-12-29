@@ -1,4 +1,5 @@
 pub mod connector;
+pub mod service;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]

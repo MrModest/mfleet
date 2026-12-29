@@ -6,18 +6,17 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{TimeDelta, Utc};
 use mfleet_connectors::{
-    access::{self, Authorization},
+    access,
     mcp::{Shutdown, Tool},
 };
 use mfleet_secrets::Secrets;
 use regex::Regex;
 
 use super::{
-    CliResult, Failure, ResultExt, Target, config_dir, connect, connector_failure, read_connector,
-    resolve_target, shell_arg, state_dir,
+    CliResult, Failure, ResultExt, Target, WAIT_FOR_ACCESS_TOKEN, config_dir, connect,
+    connector_failure, read_connector, refuse_gateway, resolve_target,
 };
-
-const WAIT_FOR_ACCESS_TOKEN: &str = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token.";
+use crate::operations::state_dir;
 
 pub(super) fn require_terminal(stdin: bool, stdout: bool) -> CliResult<()> {
     (stdin && stdout)
@@ -41,6 +40,7 @@ pub(super) fn run(
 
     let config = config_dir()?;
     let connector = read_connector(&config, name)?;
+    refuse_gateway(name, &connector, "access")?;
     if !connector.require_access_token {
         return Err((
             Failure::Config,
@@ -82,30 +82,6 @@ fn parse_pattern(value: Option<&str>, flag: &str) -> CliResult<Option<Regex>> {
         .code(Failure::Usage)
 }
 
-pub(super) fn authorize(name: &str, tool: &str, token: Option<&str>) -> CliResult<()> {
-    let authorization = match token {
-        Some(token) => {
-            let dir = state_dir().code(Failure::Config)?;
-            access::authorize(&dir, name, tool, token).code(Failure::Config)?
-        }
-        None => Authorization::InvalidToken,
-    };
-    let reason = match authorization {
-        Authorization::Granted => return Ok(()),
-        Authorization::InvalidToken => format!("{name} needs an access token from the user."),
-        Authorization::ToolNotAllowed => {
-            format!("The access token for {name} does not allow this tool.")
-        }
-    };
-    Err((
-        Failure::Authorization,
-        anyhow!(
-            "{reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with `mfleet connector access {}`.",
-            shell_arg(name)
-        ),
-    ))
-}
-
 fn parse_duration(value: &str) -> Result<TimeDelta> {
     let invalid = || anyhow!("--expires-in must be a positive duration such as 30m, 2h, or 1d");
     let (amount, unit) = value
@@ -133,10 +109,7 @@ fn parse_duration(value: &str) -> Result<TimeDelta> {
 async fn discover(target: &mut Target, shutdown: Shutdown) -> CliResult<Vec<Tool>> {
     let client = connect(target, shutdown, None).await?;
     let tools = client.list_tools_for_access().await;
-    client
-        .finish(tools)
-        .await
-        .map_err(|error| connector_failure(&target.name, error))
+    client.finish(tools).await.map_err(connector_failure)
 }
 
 fn allowed_tools(

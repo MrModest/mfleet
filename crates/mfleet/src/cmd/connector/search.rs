@@ -22,12 +22,13 @@ use mfleet_connectors::{
 use mfleet_secrets::Secrets;
 
 use super::{
-    CliResult, Failure, ResultExt, SecretsFix, Shutdown, Target, config_dir, connect,
-    connector_failure, load_target, metadata_command, prerequisites_for, shell_arg,
+    CliResult, Failure, ResultExt, Shutdown, Source, config_dir, connect, connector_failure,
+    gateway, metadata_command, open_source, shell_arg,
 };
+use crate::operations::{Fault, SecretsFix, Target, prerequisites_for};
 
 const PARALLEL_REFRESHES: usize = 8;
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize)]
 struct Match<'a> {
@@ -101,17 +102,17 @@ impl Search {
     }
 }
 
-struct Completed {
-    name: String,
-    tools: Option<Vec<ToolSummary>>,
-    result: CliResult<()>,
-    cache_used: Option<CacheUse>,
-    fix: Option<Fix>,
+pub(super) struct Completed {
+    pub(super) name: String,
+    pub(super) tools: Option<Vec<ToolSummary>>,
+    pub(super) result: CliResult<()>,
+    pub(super) cache_used: Option<CacheUse>,
+    pub(super) fix: Option<Fix>,
 }
 
-struct CacheUse {
-    age: Duration,
-    stale: bool,
+pub(super) struct CacheUse {
+    pub(super) age: Duration,
+    pub(super) stale: bool,
 }
 
 pub(super) async fn run(
@@ -236,13 +237,14 @@ async fn gather(search: &mut Search, refresh: bool, shutdown: &Shutdown) -> CliR
                 continue;
             }
         };
-        let target = load_target(&dir, &secrets, &name).and_then(|target| {
-            target
-                .context("The connector file disappeared during search.")
-                .code(Failure::Config)
-        });
-        let target = match target {
-            Ok(target) => target,
+        let source = mfleet_connectors::load(&dir, &name)
+            .and_then(|connector| {
+                connector.context("The connector file disappeared during search.")
+            })
+            .code(Failure::Config)
+            .and_then(|connector| open_source(&dir, &secrets, &name, connector, None));
+        let source = match source {
+            Ok(source) => source,
             Err((kind, error)) => {
                 let (reason, fix) = match error.downcast_ref::<SecretsFix>() {
                     Some(missing) => (
@@ -263,7 +265,7 @@ async fn gather(search: &mut Search, refresh: bool, shutdown: &Shutdown) -> CliR
                 continue;
             }
         };
-        pending.spawn(refresh_tools(target, refresh, shutdown.clone()));
+        pending.spawn(refresh_tools(source, refresh, shutdown.clone()));
         if pending.len() == PARALLEL_REFRESHES
             && let Some(result) = pending.join_next().await
         {
@@ -276,7 +278,13 @@ async fn gather(search: &mut Search, refresh: bool, shutdown: &Shutdown) -> CliR
     Ok(())
 }
 
-async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) -> Completed {
+async fn refresh_tools(source: Source, refresh: bool, shutdown: Shutdown) -> Completed {
+    let mut target = match source {
+        Source::Local(target) => target,
+        Source::Gateway(remote) => {
+            return gateway::refresh_tools(&remote, refresh, shutdown).await;
+        }
+    };
     let cache = target.cache.take();
     let cached = cache
         .as_ref()
@@ -308,7 +316,7 @@ async fn refresh_tools(mut target: Target, refresh: bool, shutdown: Shutdown) ->
         let tools = client.list_tools().await;
         client.finish(tools).await.map_err(|error| {
             if is_stdio {
-                connector_failure(&target.name, error)
+                connector_failure(error)
             } else {
                 (Failure::Connection, error)
             }
@@ -386,7 +394,11 @@ const LOGIN_REQUIRED: &str = "login required: no valid authorization is stored";
 fn connector_reason(kind: Failure, error: &anyhow::Error) -> String {
     match kind {
         // The error carries the fix, which has a field of its own.
+        Failure::Authorization if error.is::<Fault>() => {
+            format!("on the gateway: {LOGIN_REQUIRED}")
+        }
         Failure::Authorization => LOGIN_REQUIRED.into(),
+        _ if error.is::<Fault>() => format!("on the gateway: {}", problem_reason(error)),
         _ => problem_reason(error),
     }
 }
@@ -411,13 +423,13 @@ fn problem_reason(error: &anyhow::Error) -> String {
 
 /// What would repair a problem. The text format puts `verb` in front; `--json`
 /// has the text alone, a command wherever one exists.
-struct Fix {
+pub(super) struct Fix {
     verb: &'static str,
     text: String,
 }
 
 impl Fix {
-    fn new(verb: &'static str, text: impl Into<String>) -> Self {
+    pub(super) fn new(verb: &'static str, text: impl Into<String>) -> Self {
         Self {
             verb,
             text: text.into(),

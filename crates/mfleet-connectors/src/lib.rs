@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use http::{HeaderName, HeaderValue, header};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use builtin::{Builtin, BuiltinConnector, BuiltinEndpoint};
@@ -31,12 +31,20 @@ pub struct Connector {
     pub require_access_token: bool,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorMetadata {
-    #[serde(default, deserialize_with = "metadata_string")]
+    #[serde(
+        default,
+        deserialize_with = "metadata_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source: Option<String>,
-    #[serde(default, deserialize_with = "metadata_string")]
+    #[serde(
+        default,
+        deserialize_with = "metadata_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub prerequisites: Option<String>,
 }
 
@@ -45,6 +53,14 @@ pub enum Transport {
     Http(HttpConnector),
     Stdio(StdioConnector),
     Builtin(BuiltinConnector),
+    Gateway(GatewayConnector),
+}
+
+/// A connector that runs on the mfleet gateway named in `config.yml`.
+#[derive(Debug)]
+pub struct GatewayConnector {
+    /// The connector's name on the gateway, which may differ from the local one.
+    pub connector: String,
 }
 
 #[derive(Debug)]
@@ -150,6 +166,10 @@ impl Connector {
                 }))
             }
             Transport::Builtin(builtin) => builtin.resolve(secret).map(Endpoint::Builtin),
+            Transport::Gateway(_) => bail!(
+                "{} has type: gateway, so it has no endpoint on this host",
+                self.path.display()
+            ),
         }
     }
 }
@@ -285,6 +305,8 @@ struct ConnectorFile {
     command: Option<String>,
     #[serde(default, deserialize_with = "present")]
     builtin: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    connector: Option<String>,
     // `Some(None)` is an explicit null, which a stdio or HTTP connector
     // treats as absent and a built-in connector rejects.
     #[serde(default, deserialize_with = "present")]
@@ -299,8 +321,8 @@ struct ConnectorFile {
     auth: Option<Option<AuthFile>>,
     #[serde(default, deserialize_with = "present")]
     metadata: Option<ConnectorMetadata>,
-    #[serde(default)]
-    require_access_token: bool,
+    #[serde(default, deserialize_with = "present")]
+    require_access_token: Option<bool>,
 }
 
 /// `auth: oauth`, or `auth: {oauth: {client_id: ..., client_secret: ...}}`.
@@ -336,19 +358,30 @@ struct OAuthFile {
 enum ConnectorType {
     Mcp,
     Builtin,
+    Gateway,
+}
+
+/// Whether `<name>.yml` is a file directly in the connectors directory, so a
+/// name from a request cannot reach another directory.
+fn is_connector_name(name: &str) -> bool {
+    let filename = format!("{name}.yml");
+    let mut components = Path::new(&filename).components();
+    !name.is_empty()
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+}
+
+/// Whether credentials may go to this URL: HTTPS, or plain HTTP to this host only.
+pub fn is_secure_url(url: &Url) -> bool {
+    oauth::is_secure(url)
 }
 
 /// Loads the named connector, returning None when it is absent.
 pub fn load(config_dir: &Path, name: &str) -> Result<Option<Connector>> {
-    let filename = format!("{name}.yml");
-    let mut components = Path::new(&filename).components();
-    if name.is_empty()
-        || !matches!(components.next(), Some(Component::Normal(_)))
-        || components.next().is_some()
-    {
+    if !is_connector_name(name) {
         return Ok(None);
     }
-    let path = config_dir.join("connectors").join(filename);
+    let path = config_dir.join("connectors").join(format!("{name}.yml"));
     let data = match fs::read_to_string(&path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -464,6 +497,7 @@ fn parse_file(path: &Path, data: &str, builtins: &[&'static dyn Builtin]) -> Res
         url,
         command,
         builtin,
+        connector,
         args,
         cwd,
         env,
@@ -472,6 +506,37 @@ fn parse_file(path: &Path, data: &str, builtins: &[&'static dyn Builtin]) -> Res
         metadata,
         require_access_token,
     } = serde_saphyr::from_str_with_options(data, options)?;
+    if let ConnectorType::Gateway = kind {
+        let others = [
+            ("url", url.is_some()),
+            ("command", command.is_some()),
+            ("builtin", builtin.is_some()),
+            ("args", args.is_some()),
+            ("cwd", cwd.is_some()),
+            ("env", env.is_some()),
+            ("headers", headers.is_some()),
+            ("auth", auth.is_some()),
+            ("metadata", metadata.is_some()),
+            ("require_access_token", require_access_token.is_some()),
+        ];
+        if let Some((field, _)) = others.iter().find(|(_, set)| *set) {
+            bail!("{field} cannot be used with type: gateway; set it on the gateway host");
+        }
+        let connector = connector.context("type: gateway needs `connector: <name>`")?;
+        // `.` and `..` cannot be a URL path segment, not even percent-encoded.
+        ensure!(
+            is_connector_name(&connector) && !matches!(connector.as_str(), "." | ".."),
+            "invalid connector name {connector:?}"
+        );
+        return Ok(Connector {
+            path: path.to_owned(),
+            transport: Transport::Gateway(GatewayConnector { connector }),
+            metadata: ConnectorMetadata::default(),
+            require_access_token: false,
+        });
+    }
+    ensure!(connector.is_none(), "connector requires type: gateway");
+    let require_access_token = require_access_token.unwrap_or_default();
     let ConnectorMetadata {
         source,
         prerequisites,
@@ -1306,6 +1371,56 @@ mod tests {
                 format!("{error:#}").contains(&format!("{name} cannot be used with type: builtin")),
                 "{field}: {error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_gateway_connectors_with_nothing_but_a_name() {
+        let connector = parse(FILE.into(), "type: gateway\nconnector: gmail\n").unwrap();
+        let Transport::Gateway(gateway) = &connector.transport else {
+            panic!("expected a gateway connector");
+        };
+        assert_eq!(gateway.connector, "gmail");
+        assert!(connector.resolve(|_| unreachable!()).is_err());
+
+        for field in [
+            "url: https://example.com",
+            "command: x",
+            "builtin: example",
+            "args: null",
+            "cwd: null",
+            "env: null",
+            "headers: {}",
+            "auth: null",
+            "metadata: {}",
+            "require_access_token: false",
+        ] {
+            let data = format!("type: gateway\nconnector: gmail\n{field}\n");
+            let error = format!("{:#}", parse(FILE.into(), &data).unwrap_err());
+            let name = field.split(':').next().unwrap();
+            assert!(
+                error.contains(&format!("{name} cannot be used with type: gateway")),
+                "{error}"
+            );
+        }
+        for (data, expected) in [
+            ("type: gateway\n", "needs `connector: <name>`"),
+            ("type: gateway\nconnector: ''\n", "invalid connector name"),
+            ("type: gateway\nconnector: ../x\n", "invalid connector name"),
+            ("type: gateway\nconnector: /x\n", "invalid connector name"),
+            ("type: gateway\nconnector: .\n", "invalid connector name"),
+            ("type: gateway\nconnector: ..\n", "invalid connector name"),
+            (
+                "type: gateway\nconnector: a\nextra: 1\n",
+                "unknown field `extra`",
+            ),
+            (
+                "type: mcp\ncommand: x\nconnector: a\n",
+                "connector requires type: gateway",
+            ),
+        ] {
+            let error = format!("{:#}", parse(FILE.into(), data).unwrap_err());
+            assert!(error.contains(expected), "{data}: {error}");
         }
     }
 
