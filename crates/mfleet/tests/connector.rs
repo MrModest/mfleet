@@ -2208,9 +2208,8 @@ async fn access_denials_do_not_contact_the_server() {
         );
         assert_eq!(output.stderr, expected.as_bytes());
     }
-    let stored = fs::read_to_string(store).unwrap();
-    assert!(!stored.contains(&digest(expired)));
-    assert!(stored.contains(&digest(wrong_tool)));
+    // A check only reads the file. The next mint removes expired grants.
+    assert_eq!(fs::read_to_string(store).unwrap(), grants.to_string());
 }
 
 #[tokio::test]

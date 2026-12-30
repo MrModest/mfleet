@@ -111,9 +111,9 @@ hello
 
 Use `mfleet connector call demo echo --help` to see the tool description and input schema.
 
-Set `require_access_token: true` in any connector file to require a time-limited grant for tool calls. The user creates a grant with `mfleet connector access <name>` in a terminal, with both stdin and stdout attached. Use `--expires-in 2h` to set the lifetime, `--tool-matches` and `--tool-not-matches` to filter tool names, or `--read-only` to select tools that declare themselves read-only. Pass the grant to `connector call` with `--access-token`.
+Set `require_access_token: true` in any connector file to require a time-limited grant for tool calls. For a connector on this host, the user creates a grant with `mfleet connector access <name>` in a terminal, with both stdin and stdout attached. For a gateway connector, anyone on the client host can run the same command, and the gateway's owner accepts or denies the request in Telegram. See [Approve access requests](docs/cli.md#approve-access-requests) for the setup. Use `--expires-in 2h` to set the lifetime, `--tool-matches` and `--tool-not-matches` to filter tool names, or `--read-only` to select tools that declare themselves read-only. Pass the grant to `connector call` with `--access-token`.
 
-Agents should search first, inspect the tool's input schema, then call it. If mfleet denies a call because it needs a grant, ask the user to create it and wait for the token. If search reports a required OAuth login, ask the user to sign in.
+Agents should search first, inspect the tool's input schema, then call it. If mfleet denies a call because it needs a grant, follow the error: for a local connector, ask the user to create the grant and wait for the token. For a gateway connector, run `mfleet connector access <name>` and wait for the owner's answer. If search reports a required OAuth login, ask the user to sign in.
 
 See the [CLI reference](docs/cli.md) for all commands, flags, and output formats.
 
@@ -123,10 +123,10 @@ See the [CLI reference](docs/cli.md) for all commands, flags, and output formats
 | --- | --- |
 | 0 | Success. List and search can succeed while reporting some connector problems. |
 | 1 | The tool or operation reported an error. |
-| 2 | Invalid usage, such as a bad JSON payload or a grant request outside a terminal. |
+| 2 | Invalid usage, such as a bad JSON payload or a grant request for a local connector outside a terminal. |
 | 3 | Configuration error, such as an unknown connector, an unreadable secret, or a gateway that rejects this client. |
 | 4 | Connection, protocol, or connector failure. |
-| 5 | Authorization required, such as an OAuth login or a connector access grant. |
+| 5 | Authorization required, such as an OAuth login or a connector access grant, or an access request that was denied. |
 
 ## Development
 

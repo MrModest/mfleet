@@ -689,15 +689,12 @@ async fn the_gateway_enforces_access_tokens_before_contacting_the_server() {
     let access_token = "mfa_test-access-token";
     grant(&host, "mail", access_token);
 
-    let wait = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token. The user creates one with `mfleet connector access mail` on the gateway host.";
+    let advice = "Run `mfleet connector access inbox` to request one. The gateway's owner will be asked to approve it.";
     for (args, reason) in [
-        (
-            &["echo", PAYLOAD][..],
-            "inbox needs an access token from the user.",
-        ),
+        (&["echo", PAYLOAD][..], "inbox needs an access token."),
         (
             &["echo", PAYLOAD, "--access-token", "mfa_wrong"],
-            "inbox needs an access token from the user.",
+            "inbox needs an access token.",
         ),
         (
             &["slow", "{}", "--access-token", access_token],
@@ -705,7 +702,7 @@ async fn the_gateway_enforces_access_tokens_before_contacting_the_server() {
         ),
     ] {
         let output = client.run(&[&["call", "inbox"], args].concat(), 5).await;
-        assert_eq!(stderr(&output), format!("error: {reason} {wait}\n"));
+        assert_eq!(stderr(&output), format!("error: {reason} {advice}\n"));
     }
     // The local file cannot switch the check off.
     client.connector(
@@ -948,7 +945,7 @@ async fn faults_use_the_local_name_and_say_where_the_fix_belongs() {
         "{text}"
     );
 
-    // Logins and grants live on the gateway host.
+    // Logins live on the gateway host.
     for command in ["login", "logout"] {
         let output = client.run(&[command, "m"], 3).await;
         assert!(
@@ -957,21 +954,6 @@ async fn faults_use_the_local_name_and_say_where_the_fix_belongs() {
             )),
             "{output:?}"
         );
-    }
-    if python3_available() {
-        let output = support::mfleet(client.dir.path(), client.dir.path(), client.dir.path());
-        let binary = output.as_std().get_program().to_owned();
-        let output = tokio::process::Command::new("python3")
-            .arg(STDIO_FIXTURE.replace("stdio_server", "with_terminal"))
-            .arg("io")
-            .arg(binary)
-            .args(["connector", "access", "m"])
-            .env("MFLEET_CONFIG_DIR", client.dir.path())
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-        assert!(stderr(&output).contains("mfleet connector access mail"));
     }
 
     // A name in the URL cannot leave the connectors directory.
