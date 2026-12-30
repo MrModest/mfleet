@@ -39,10 +39,13 @@ The gateway speaks JSON over HTTP and is served by axum. It has no TLS of its ow
 | `GET /v1/connectors/{name}/metadata` | `source` and `prerequisites` |
 | `GET /v1/connectors/{name}/tools` | MCP tools |
 | `POST /v1/connectors/{name}/call` | MCP tool result. The body has `tool`, `arguments` and an optional `access_token` |
+| `POST /v1/connectors/{name}/login` | Login ID, authorization URL and the issuer to expect. The body has only `port` |
+| `POST /v1/connectors/{name}/login/finish` | `null`. The body has `id` and `redirect`, the return URL |
+| `POST /v1/connectors/{name}/logout` | Whether there were tokens to delete |
 
 Success is a 200 with the data. A failed operation is a 422 with `kind`, `message`, and sometimes `command` and `prerequisites`. The client maps `kind` to an exit code and writes the advice itself, because only the client knows the connector's local name. Every failure has the same status because the kind is in the body, and because some proxies replace the body of a 5xx response. A rejected client gets a 401 with no body.
 
-A call that fails after its request was sent may still have run its tool. The client never retries it, and the error says that the tool may have run.
+A call that fails after its request was sent may still have run its tool. The client never retries it, and the error says that the tool may have run. The same holds for the request that finishes a login.
 
 The server, `clients.yml`, authentication, error format and log belong to mfleet as a whole. Only the routes under `/v1/connectors/` are about connectors.
 
@@ -57,6 +60,19 @@ The server and the client live in the binary, in `crates/mfleet/src/gateway/`. [
 ### Concurrency
 
 Each request runs on its own `spawn_blocking` thread with its own current-thread runtime, so it runs as a CLI process would. Waiting for sops or a file lock holds up only that request, and there is no lock across the whole gateway. The file locks that already make parallel CLI processes safe also serve parallel requests.
+
+Requests for a login are an exception: they still run on a blocking-pool thread, but use the server's own runtime for connections and timers. A login keeps its HTTP client between the two requests, and pooled connections do not survive the runtime that opened them.
+
+### Logins
+
+Any client can log a connector in or out, for all clients. The login runs on the gateway with the same code as a local one, and the client only stands in for the browser's side. It listens on a loopback port or reads the pasted return URL, and sends that URL to the gateway.
+
+- The client sends a port and no address. The gateway builds `http://127.0.0.1:<port>/callback` itself, so no client can have a code sent elsewhere.
+- The client ignores redirects that do not match this login's callback address, `state` and issuer. The gateway makes the same checks again. A redirect that fails them does not use up the login.
+- The gateway keeps started logins in memory for 5 minutes, at most 8 for each client. A client that starts more loses its oldest one, so logins that were abandoned cannot lock the user out. A restart loses them all.
+- A login has a random 256-bit ID and belongs to the client and connector it was started for. Anyone else gets the same answer as for an unknown ID. IDs are never logged.
+- Two logins to one connector can run at once, and the last to finish is kept. The token file's lock makes logins, logouts and refreshes take turns. A refresh reads the tokens again once it has the lock, so it uses those of a login that finished in the meantime.
+- The authorization server's error messages can quote a request, so the gateway redacts the code, `state` and PKCE verifier from them.
 
 ### Clients
 
@@ -76,7 +92,9 @@ Tool lists, results and errors are redacted on the gateway before they are sent.
 
 - A client host needs one secret, the gateway token, instead of one for each connector. Anyone with that token and an allowed address can use every connector on the gateway that does not require an access token.
 - Stdio connectors run on the gateway host, with its files and its working directory.
-- `login`, `logout` and `access` still have to be run on the gateway host. Forwarding a login will need state that outlives one request, which the server's shared state can hold.
+- `access` still has to be run on the gateway host.
+- Any client can end a login that the others use, or replace it with one for another account. The owner wants a login from any host to work, so there is no separate permission for it.
+- An authorization URL shows the client the connector's full URL as its `resource`. A connector with `auth: oauth` must not have a credential in its URL.
 - The gateway's routes do not depend on whether the CLI or the client daemon calls them.
 - The gateway cannot use connectors from another gateway. This rules out loops and keeps it clear where a credential is.
 - The gateway decrypts secrets for every request that needs them. That costs one sops run per request and means that an edited secret applies at once.

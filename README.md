@@ -94,7 +94,7 @@ type: gateway
 connector: gmail
 ```
 
-This connector runs on the host that `config.yml` names, which keeps its credentials. That host runs `mfleet service gateway start` behind a reverse proxy with TLS. Run `mfleet service gateway token generate <name>` to get a token for a client and its entry for the gateway's `clients.yml`. See [Gateway](docs/cli.md#gateway) for the setup.
+This connector runs on the host that `config.yml` names, which keeps its credentials. That host runs `mfleet service gateway start` behind a reverse proxy with TLS. Run `mfleet service gateway token generate <name>` to get a token for a client and its entry for the gateway's `clients.yml`. For a connector that uses OAuth, run `mfleet connector login gmail` on any client host. The gateway keeps the login for all of them. See [Gateway](docs/cli.md#gateway) for the setup.
 
 ## Use it
 

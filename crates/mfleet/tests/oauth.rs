@@ -88,6 +88,15 @@ enum RefreshMode {
     Fail,
 }
 
+/// What the token endpoint does with an authorization code.
+#[derive(Clone, Copy, PartialEq)]
+enum CodeMode {
+    Accept,
+    /// A refusal that quotes the whole request, as some servers do.
+    Quote,
+    Hang,
+}
+
 struct AuthState {
     base: String,
     generation: u32,
@@ -103,8 +112,11 @@ struct AuthState {
     refresh_scope: Option<String>,
     /// The `Authorization` header of the last token request.
     token_auth: Option<String>,
-    /// The PKCE challenge of the login under way, as the browser would bring it.
-    challenge: Option<String>,
+    /// The PKCE challenges of the logins under way, as the browser would bring them.
+    challenges: HashSet<String>,
+    /// Every PKCE verifier presented to the token endpoint.
+    verifiers_seen: Vec<String>,
+    code_mode: CodeMode,
     /// Every authorization code presented to the token endpoint.
     codes_seen: Vec<String>,
     advertise_s256: bool,
@@ -142,7 +154,9 @@ async fn serve(connector_auth: &str) -> Fixture {
         refresh_tokens_seen: Vec::new(),
         refresh_scope: None,
         token_auth: None,
-        challenge: None,
+        challenges: HashSet::new(),
+        verifiers_seen: Vec::new(),
+        code_mode: CodeMode::Accept,
         codes_seen: Vec::new(),
         advertise_s256: true,
         resource: None,
@@ -262,10 +276,14 @@ async fn authorization_server(State(auth): State<Shared>) -> Json<Value> {
 }
 
 async fn register(State(auth): State<Shared>, Json(body): Json<Value>) -> impl IntoResponse {
-    auth.lock().unwrap().registrations += 1;
+    let client_id = {
+        let mut auth = auth.lock().unwrap();
+        auth.registrations += 1;
+        format!("registered-{}", auth.registrations)
+    };
     (
         StatusCode::CREATED,
-        Json(json!({"client_id": "registered", "redirect_uris": body["redirect_uris"]})),
+        Json(json!({"client_id": client_id, "redirect_uris": body["redirect_uris"]})),
     )
 }
 
@@ -274,6 +292,12 @@ async fn token(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    let hang = auth.lock().unwrap().code_mode == CodeMode::Hang;
+    if hang && form["grant_type"] == "authorization_code" {
+        let code = form["code"].clone();
+        auth.lock().unwrap().codes_seen.push(code);
+        std::future::pending::<()>().await;
+    }
     let mut auth = auth.lock().unwrap();
     auth.token_auth = headers
         .get(AUTHORIZATION)
@@ -292,8 +316,14 @@ async fn token(
             let code = form.get("code").cloned().unwrap_or_default();
             auth.codes_seen.push(code.clone());
             let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+            auth.verifiers_seen.push(verifier.clone());
+            if auth.code_mode == CodeMode::Quote {
+                let description = format!("refused {code} with {verifier}");
+                let error = json!({"error": "invalid_grant", "error_description": description});
+                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+            }
             let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-            if code != "the-code" || auth.challenge.take() != Some(challenge) {
+            if code != "the-code" || !auth.challenges.remove(&challenge) {
                 return invalid_grant();
             }
         }
@@ -389,10 +419,11 @@ struct PendingLogin {
 /// Starts `login`, reads the authorization URL it prints, and hands the PKCE
 /// challenge to the fixture as a browser visit would.
 async fn start_login(fixture: &Fixture, name: &str) -> PendingLogin {
-    let mut child = command(fixture, &["login", name])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    await_login(fixture, command(fixture, &["login", name])).await
+}
+
+async fn await_login(fixture: &Fixture, mut command: Command) -> PendingLogin {
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut printed = String::new();
     let url = loop {
@@ -409,7 +440,7 @@ async fn start_login(fixture: &Fixture, name: &str) -> PendingLogin {
     };
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(query["code_challenge_method"], "S256");
-    fixture.with(|auth| auth.challenge = Some(query["code_challenge"].clone()));
+    fixture.with(|auth| auth.challenges.insert(query["code_challenge"].clone()));
     PendingLogin {
         child,
         stderr,
@@ -1264,14 +1295,14 @@ async fn a_gateway_refreshes_two_logins_for_parallel_calls() {
         assert!(seen.len() >= 2, "{seen:?}");
     }
 
-    // The client sees the login state, and that a login belongs elsewhere.
+    // The client sees the login state, and can repair it from here.
     let show = clients[0].run(&["show", "test"], 0).await;
     assert!(text(&show.stdout).contains("Auth: oauth"), "{show:?}");
     first.lock().unwrap().refresh_mode = RefreshMode::Reject;
     let output = clients[0].run(&["call", "test", "echo", PAYLOAD], 5).await;
     assert_no_token(&output);
     assert!(
-        text(&output.stderr).ends_with("run on the gateway host: mfleet connector login test\n"),
+        text(&output.stderr).ends_with("\n  run: mfleet connector login test\n"),
         "{output:?}"
     );
     let log = gateway.logged("outcome=login_required").await;
@@ -1332,7 +1363,7 @@ async fn gateway_search_tells_a_missing_scope_from_a_missing_login() {
     let problem = &report["problems"][1];
     assert_eq!(problem["connector"], "work");
     assert_eq!(problem["kind"], "login_required");
-    assert_eq!(problem["fix"], "mfleet connector login test");
+    assert_eq!(problem["fix"], "mfleet connector login work");
     let reason = problem["reason"].as_str().unwrap();
     assert!(
         reason.starts_with(scope)
@@ -1343,7 +1374,7 @@ async fn gateway_search_tells_a_missing_scope_from_a_missing_login() {
     let output = client.run(&["search", "echo"], 5).await;
     let printed = text(&output.stdout);
     assert!(
-        printed.contains("    Run on the gateway host: mfleet connector login test\n")
+        printed.contains("    Run: mfleet connector login work\n")
             && printed.contains("    Check: mfleet connector show static\n"),
         "{printed}"
     );
@@ -1351,7 +1382,7 @@ async fn gateway_search_tells_a_missing_scope_from_a_missing_login() {
         let output = client.run(args, 5).await;
         assert!(
             text(&output.stderr).ends_with(
-                "Check on the gateway host: auth.oauth.scopes in the connector file, then run: mfleet connector login test\n"
+                "Check on the gateway host: auth.oauth.scopes in the connector file, then run on this host: mfleet connector login work\n"
             ),
             "{output:?}"
         );
@@ -1360,10 +1391,13 @@ async fn gateway_search_tells_a_missing_scope_from_a_missing_login() {
     // A missing login still reads as one.
     run(&fixture, &["logout", "test"], 0).await;
     let output = client.run(&["search", "echo", "--json"], 5).await;
+    let report = self::report(&output);
+    let problem = &report["problems"][1];
     assert_eq!(
-        self::report(&output)["problems"][1]["reason"],
+        problem["reason"],
         "on the gateway: login required: no valid authorization is stored"
     );
+    assert_eq!(problem["fix"], "mfleet connector login work");
 }
 
 #[tokio::test]
@@ -1381,18 +1415,18 @@ async fn login_hints_quote_connector_names() {
     .unwrap();
     let (_gateway, client) = gateway_for(&fixture).await;
     client.gateway_connector("team", name);
-    let hint = r"mfleet connector login -- 'team'\''s tools'";
+    let quoted = r"mfleet connector login -- 'team'\''s tools'";
+    // On the client it is the local name that counts.
+    let plain = "mfleet connector login team";
     let call = |name| ["call", name, "echo", PAYLOAD];
 
     let output = run(&fixture, &["show", name], 5).await;
-    assert!(text(&output.stdout).contains(&format!("Login: login required (run: {hint})\n")));
+    assert!(text(&output.stdout).contains(&format!("Login: login required (run: {quoted})\n")));
     let output = client.run(&["show", "team"], 5).await;
-    assert!(text(&output.stdout).contains(&format!(
-        "Login: login required (run on the gateway host: {hint})\n"
-    )));
+    assert!(text(&output.stdout).contains(&format!("Login: login required (run: {plain})\n")));
     let mut outputs = vec![
-        run(&fixture, &call(name), 5).await,
-        client.run(&call("team"), 5).await,
+        (run(&fixture, &call(name), 5).await, quoted),
+        (client.run(&call("team"), 5).await, plain),
     ];
 
     let mut refused = start_login(&fixture, name).await;
@@ -1401,17 +1435,491 @@ async fn login_hints_quote_connector_names() {
         refused.query["state"]
     ));
     refused.paste(&redirect).await;
-    outputs.push(refused.finish(5).await);
+    outputs.push((refused.finish(5).await, quoted));
 
     login_as(&fixture, name, 0).await;
     fixture.with(|auth| auth.reject_tool_scope = true);
-    outputs.push(run(&fixture, &call(name), 5).await);
-    outputs.push(client.run(&call("team"), 5).await);
-    for output in outputs {
+    outputs.push((run(&fixture, &call(name), 5).await, quoted));
+    outputs.push((client.run(&call("team"), 5).await, plain));
+    for (output, hint) in outputs {
         assert!(
             text(&output.stderr).ends_with(&format!("run: {hint}\n"))
-                || text(&output.stderr).ends_with(&format!("run on the gateway host: {hint}\n")),
+                || text(&output.stderr).ends_with(&format!("run on this host: {hint}\n")),
             "{output:?}"
         );
     }
+}
+
+// Logins that run on the gateway and are completed from a client host.
+
+/// A gateway on the fixture's host with the clients `a` and `b`, which know
+/// its connector `test` as `work`. None without sops or age-keygen.
+async fn gateway_with_clients(
+    fixture: &Fixture,
+    secrets: &str,
+) -> Option<(support::Gateway, [support::ClientHost; 2])> {
+    if !write_secrets(fixture.config.path(), secrets) {
+        return None;
+    }
+    support::write_clients(
+        fixture.config.path(),
+        &[
+            support::client_entry("a", "token-a"),
+            support::client_entry("b", "token-b"),
+        ],
+    );
+    let mut command = support::mfleet(
+        fixture.config.path(),
+        fixture.state.path(),
+        fixture.cache.path(),
+    );
+    command.current_dir(fixture.state.path());
+    let gateway = support::Gateway::start(command, &[]).await;
+    let clients = ["token-a", "token-b"].map(|token| {
+        let client = support::ClientHost::new(&gateway.address, token).unwrap();
+        client.gateway_connector("work", "test");
+        client
+    });
+    Some((gateway, clients))
+}
+
+async fn start_client_login(fixture: &Fixture, client: &support::ClientHost) -> PendingLogin {
+    let mut command = client.command(&["login", "work"]);
+    command.env("BROWSER", "true");
+    await_login(fixture, command).await
+}
+
+/// Nothing that must stay on the gateway may be in `text`.
+fn assert_no_credential(fixture: &Fixture, text: &str) {
+    assert!(!text.contains("tok-"), "a token or client secret: {text}");
+    for secret in fixture.with(|auth| [&auth.verifiers_seen[..], &auth.codes_seen].concat()) {
+        assert!(!text.contains(&secret), "{secret:?} in {text}");
+    }
+}
+
+/// Sends a request as the client with `token`, without mfleet's own checks.
+async fn post_json(
+    gateway: &support::Gateway,
+    token: &str,
+    route: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client
+        .post(format!("{}/v1/connectors/{route}", gateway.address))
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send();
+    let response = within(response).await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn one_pasted_login_on_the_gateway_serves_every_client_until_one_logs_out() {
+    let fixture = serve(
+        "auth:\n  oauth:\n    client_id: preregistered\n    client_secret: ${secret:app.secret}\n",
+    )
+    .await;
+    let secrets = "app:\n  secret: shh-tok-secret\n";
+    let Some((gateway, [a, b])) = gateway_with_clients(&fixture, secrets).await else {
+        return;
+    };
+    let call = ["call", "work", "echo", PAYLOAD];
+    a.run(&call, 5).await;
+
+    let mut login = start_client_login(&fixture, &a).await;
+    let state = login.query["state"].clone();
+    let port = url::Url::parse(&login.query["redirect_uri"])
+        .unwrap()
+        .port()
+        .unwrap();
+    for wrong in [
+        "not a url\n".to_owned(),
+        login.redirect("code=bad-code&state=forged"),
+        format!("http://192.0.2.1:{port}/callback?code=bad-code&state={state}\n"),
+        login.redirect(&format!(
+            "code=bad-code&state={state}&iss=https://other.example.com"
+        )),
+    ] {
+        login.paste(&wrong).await;
+    }
+    let redirect = login.redirect(&format!("code=the-code&state={state}"));
+    login.paste(&redirect).await;
+    let output = login.finish(0).await;
+    assert_eq!(text(&output.stdout), "Logged in to work.\n");
+    let printed = text(&output.stderr);
+    assert!(printed.starts_with("Open this URL to log in to work:\n"));
+    let rejections = printed.matches("That is not the redirect for this login (");
+    assert_eq!(rejections.count(), 4, "{printed}");
+    assert_eq!(fixture.with(|auth| auth.codes_seen.clone()), ["the-code"]);
+    assert_no_credential(&fixture, &support::all_text(&output));
+
+    for client in [&a, &b] {
+        let output = client.run(&call, 0).await;
+        assert_eq!(text(&output.stdout), "hi\n");
+        let show = client.run(&["show", "work"], 0).await;
+        assert!(text(&show.stdout).contains("Login: logged in\n"));
+        assert_no_credential(&fixture, &support::all_text(&show));
+        assert!(!client.dir.path().join("state").exists());
+    }
+
+    let output = b.run(&["logout", "work"], 0).await;
+    assert_eq!(text(&output.stdout), "Logged out of work.\n");
+    let output = a.run(&call, 5).await;
+    assert_eq!(
+        text(&output.stderr),
+        "error: connector \"work\" needs authorization\n  run: mfleet connector login work\n"
+    );
+    let output = a.run(&["logout", "work"], 0).await;
+    assert_eq!(text(&output.stdout), "work had no stored tokens.\n");
+
+    let log = gateway.logged("operation=logout").await;
+    for line in [
+        "client=\"a\" operation=login_start connector=\"test\" outcome=ok",
+        "client=\"a\" operation=login_finish connector=\"test\" outcome=ok",
+        "client=\"b\" operation=logout connector=\"test\" outcome=ok",
+    ] {
+        assert!(log.contains(line), "{log}");
+    }
+    assert_no_credential(&fixture, &log);
+    assert!(!log.contains(&state), "{log}");
+}
+
+#[tokio::test]
+async fn a_gateway_login_takes_the_browsers_redirect() {
+    let fixture = serve("auth: oauth\n").await;
+    let Some((_gateway, [a, b])) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    let mut login = start_client_login(&fixture, &a).await;
+    let redirect = url::Url::parse(&login.query["redirect_uri"]).unwrap();
+    let address = format!("127.0.0.1:{}", redirect.port().unwrap());
+    for other in ["/favicon.ico", "/callback?code=bad-code&state=forged"] {
+        let answer = http_get(&address, other).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    }
+    let issuer = fixture.with(|auth| auth.base.clone());
+    let state = &login.query["state"];
+    let path = format!("/callback?code=the-code&state={state}&iss={issuer}");
+    let answer = http_get(&address, &path).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // stdin stays open, and mfleet must exit anyway.
+    let stdin = login.child.stdin.take();
+    let output = login.finish(0).await;
+    drop(stdin);
+    assert_eq!(text(&output.stdout), "Logged in to work.\n");
+    for client in [&a, &b] {
+        client.run(&["call", "work", "echo", PAYLOAD], 0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_gateway_login_exits_five_without_quoting_the_request() {
+    let fixture = serve("auth: oauth\n").await;
+    let Some((gateway, [a, _])) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    let mut login = start_client_login(&fixture, &a).await;
+    let state = login.query["state"].clone();
+    let refusal = login.redirect(&format!(
+        "error=access_denied&error_description=No+to+{state}&state={state}"
+    ));
+    login.paste(&refusal).await;
+    let output = login.finish(5).await;
+    assert!(
+        text(&output.stderr).ends_with(
+            "\nerror: the authorization server refused the login (access_denied: No to [redacted])\n  run: mfleet connector login work\n"
+        ),
+        "{output:?}"
+    );
+
+    fixture.with(|auth| auth.code_mode = CodeMode::Quote);
+    let mut login = start_client_login(&fixture, &a).await;
+    let redirect = login.redirect(&format!("code=the-code&state={}", login.query["state"]));
+    login.paste(&redirect).await;
+    let output = login.finish(5).await;
+    let printed = text(&output.stderr);
+    assert!(
+        printed.contains("\nerror: could not exchange the authorization code for tokens: ")
+            && printed.contains("refused [redacted] with [redacted]")
+            && printed.ends_with("\n  run: mfleet connector login work\n"),
+        "{printed}"
+    );
+    assert_no_credential(&fixture, &printed);
+    let log = gateway.logged("operation=login_finish").await;
+    assert!(log.contains("outcome=login_failed"), "{log}");
+    assert_no_credential(&fixture, &log);
+}
+
+#[tokio::test]
+async fn the_gateway_checks_who_finishes_a_login_and_with_what() {
+    let fixture = serve("auth: oauth\n").await;
+    let Some((gateway, _)) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    add_connector(&fixture, "other");
+    // The client chooses a port and nothing else.
+    for body in [
+        json!({}),
+        json!({"port": 0}),
+        json!({"port": 65536}),
+        json!({"port": 4000, "redirect_uri": "https://example.com/callback"}),
+    ] {
+        let (status, answer) = post_json(&gateway, "token-a", "test/login", &body).await;
+        assert_eq!(status, 422);
+        assert_eq!(answer["message"], "invalid request body", "{body}");
+    }
+    assert_eq!(fixture.with(|auth| auth.registrations), 0);
+
+    let (status, started) =
+        post_json(&gateway, "token-a", "test/login", &json!({"port": 4000})).await;
+    assert_eq!(status, 200, "{started}");
+    let url = url::Url::parse(started["url"].as_str().unwrap()).unwrap();
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(query["redirect_uri"], "http://127.0.0.1:4000/callback");
+    fixture.with(|auth| auth.challenges.insert(query["code_challenge"].clone()));
+    let state = &query["state"];
+    let good = format!("http://127.0.0.1:4000/callback?code=the-code&state={state}");
+    let finish = |id: &Value, redirect: &str| json!({"id": id, "redirect": redirect});
+
+    // Another client, another connector and an unknown ID look the same.
+    let id = &started["id"];
+    let mut answers = Vec::new();
+    for (token, route, id) in [
+        ("token-b", "test/login/finish", id),
+        ("token-a", "other/login/finish", id),
+        ("token-a", "test/login/finish", &json!("unknown")),
+    ] {
+        answers.push(post_json(&gateway, token, route, &finish(id, &good)).await);
+    }
+    for (status, answer) in &answers {
+        assert_eq!((*status, &answer["kind"]), (422, &json!("login_failed")));
+        assert_eq!(answer, &answers[0].1);
+    }
+
+    for tampered in [
+        "junk-code".to_owned(),
+        format!("http://192.0.2.1:4000/callback?code=bad-code&state={state}"),
+        format!("https://127.0.0.1:4000/callback?code=bad-code&state={state}"),
+        format!("http://127.0.0.1:4001/callback?code=bad-code&state={state}"),
+        format!("http://127.0.0.1:4000/other?code=bad-code&state={state}"),
+        "http://127.0.0.1:4000/callback?code=bad-code&state=forged".to_owned(),
+        format!("{good}&iss=https://bad-code.example.com"),
+    ] {
+        let body = finish(id, &tampered);
+        let (status, answer) = post_json(&gateway, "token-a", "test/login/finish", &body).await;
+        assert_eq!(status, 422, "{tampered}");
+        assert_eq!(
+            answer,
+            json!({"kind": "usage", "message": "the return URL does not belong to this login"})
+        );
+    }
+    assert!(fixture.with(|auth| auth.codes_seen.is_empty()));
+
+    // None of that used the login up. Finishing it does.
+    let body = finish(id, &good);
+    let done = post_json(&gateway, "token-a", "test/login/finish", &body).await;
+    assert_eq!(done, (200, Value::Null));
+    let again = post_json(&gateway, "token-a", "test/login/finish", &body).await;
+    assert_eq!(again, answers[0]);
+    let log = gateway.logged("outcome=usage").await;
+    assert!(!log.contains("-code") && !log.contains(state), "{log}");
+    assert!(!log.contains(id.as_str().unwrap()), "{log}");
+}
+
+#[tokio::test]
+async fn two_gateway_logins_at_once_both_succeed() {
+    let fixture = serve("auth: oauth\n").await;
+    let Some((_gateway, [a, b])) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    let mut first = start_client_login(&fixture, &a).await;
+    let mut second = start_client_login(&fixture, &b).await;
+    for login in [&mut second, &mut first] {
+        let redirect = login.redirect(&format!("code=the-code&state={}", login.query["state"]));
+        login.paste(&redirect).await;
+    }
+    tokio::join!(first.finish(0), second.finish(0));
+    for client in [&a, &b] {
+        client.run(&["call", "work", "echo", PAYLOAD], 0).await;
+    }
+}
+
+/// Newer logins of the same client push out the one it waits for, which
+/// looks to the client like one that expired or a gateway that restarted.
+#[tokio::test]
+async fn a_login_the_gateway_forgot_says_to_log_in_again() {
+    let fixture = serve("auth: oauth\n").await;
+    let Some((gateway, [a, b])) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    let mut forgotten = start_client_login(&fixture, &a).await;
+    let mut kept = start_client_login(&fixture, &b).await;
+    for _ in 0..8 {
+        let (status, _) =
+            post_json(&gateway, "token-a", "test/login", &json!({"port": 4000})).await;
+        assert_eq!(status, 200);
+    }
+    for login in [&mut forgotten, &mut kept] {
+        let redirect = login.redirect(&format!("code=the-code&state={}", login.query["state"]));
+        login.paste(&redirect).await;
+    }
+    let output = forgotten.finish(5).await;
+    assert!(
+        text(&output.stderr).ends_with(
+            "\nerror: the gateway does not have this login. It may have expired, or the gateway may have restarted.\n  run: mfleet connector login work\n"
+        ),
+        "{output:?}"
+    );
+    kept.finish(0).await;
+}
+
+#[tokio::test]
+async fn gateway_login_and_logout_need_an_oauth_connector() {
+    let fixture = serve("").await;
+    let Some((_gateway, [a, _])) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    for command in ["login", "logout"] {
+        let output = a.run(&[command, "work"], 3).await;
+        assert!(
+            text(&output.stderr).starts_with(
+                "error: on the gateway: connector \"test\" does not use OAuth; add `auth: oauth` to "
+            ),
+            "{output:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_gateway_ends_a_login_that_waits_for_its_tokens() {
+    let fixture = serve("auth: oauth\n").await;
+    let Some((mut gateway, [a, b])) = gateway_with_clients(&fixture, "unused: x\n").await else {
+        return;
+    };
+    fixture.with(|auth| auth.code_mode = CodeMode::Hang);
+    // One login stays pending in the gateway, the other is being finished.
+    let _pending = start_client_login(&fixture, &b).await;
+    let mut login = start_client_login(&fixture, &a).await;
+    let redirect = login.redirect(&format!("code=the-code&state={}", login.query["state"]));
+    login.paste(&redirect).await;
+    within(async {
+        while fixture.with(|auth| auth.codes_seen.is_empty()) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    gateway.signal("-TERM").await;
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(8), gateway.wait()).await;
+    assert_eq!(stopped.expect("it stopped too slowly").code(), Some(0));
+    let log = gateway.logged("operation=login_finish").await;
+    assert!(!log.contains("panicked"), "{log}");
+    let output = login.finish(4).await;
+    assert!(
+        text(&output.stderr).contains("the gateway shut down before the operation finished"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_a_finished_login_says_it_may_have_succeeded() {
+    let finishes = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&finishes);
+    let url = "https://as.example.com/authorize?state=s1";
+    let app = Router::new()
+        .route(
+            "/v1/connectors/test/login",
+            post(async move || Json(json!({"id": "1", "url": url, "issuer": null}))),
+        )
+        .route(
+            "/v1/connectors/test/login/finish",
+            post(async move || {
+                *counter.lock().unwrap() += 1;
+                StatusCode::BAD_GATEWAY
+            }),
+        )
+        // The browser gets this URL, so it must be a web address.
+        .route(
+            "/v1/connectors/file/login",
+            post(async || Json(json!({"id": "1", "url": "file:///x?state=s1", "issuer": null}))),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let Some(client) = support::ClientHost::new(&address, "token-a") else {
+        return;
+    };
+    client.gateway_connector("work", "test");
+    client.gateway_connector("file", "file");
+    let output = client.run(&["login", "file"], 4).await;
+    assert!(text(&output.stderr).contains("unusable authorization URL"));
+
+    // The listener's port is not in this URL, so paste a URL without one
+    // first to learn the redirect address from the message.
+    let mut child = client
+        .command(&["login", "work"])
+        .env("BROWSER", "true")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    stdin.write_all(b"http://127.0.0.1/\n").await.unwrap();
+    let redirect = loop {
+        let line = within(lines.next_line()).await.unwrap().unwrap();
+        if let Some((_, rest)) = line.split_once("not the redirect address ") {
+            break rest.split(')').next().unwrap().to_owned();
+        }
+    };
+    let line = format!("{redirect}?code=the-code&state=s1\n");
+    stdin.write_all(line.as_bytes()).await.unwrap();
+    let mut message = String::new();
+    while let Some(line) = within(lines.next_line()).await.unwrap() {
+        message.push_str(&line);
+        message.push('\n');
+    }
+    assert_eq!(within(child.wait()).await.unwrap().code(), Some(4));
+    assert_eq!(
+        message,
+        format!(
+            "error: the gateway {address} answered HTTP 502\n  The login may have succeeded. Check with `mfleet connector show` before you log in again.\n"
+        )
+    );
+    assert_eq!(*finishes.lock().unwrap(), 1);
+}
+
+/// A call that waits for the token file while a login replaces the tokens
+/// must use the new ones. The login registered a new client, so the old
+/// client ID does not work with the new refresh token.
+#[tokio::test]
+async fn a_call_uses_the_tokens_of_a_login_that_finished_while_it_waited() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    fixture.with(|auth| auth.expires_in = 0);
+    let file = fixture.state.path().join("tokens.sops.yml");
+    login(&fixture, 0).await;
+    let old = fs::read(&file).unwrap();
+    fixture.with(|auth| auth.expires_in = 3600);
+    login(&fixture, 0).await;
+    let new = fs::read(&file).unwrap();
+
+    fs::write(&file, old).unwrap();
+    let lock = fs::File::open(fixture.state.path().join("tokens.sops.yml.lock")).unwrap();
+    lock.lock().unwrap();
+    let call = command(&fixture, &["call", "test", "echo", PAYLOAD])
+        .spawn()
+        .unwrap();
+    // Long enough for the call to read the old tokens and wait for the lock.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    fs::write(&file, new).unwrap();
+    drop(lock);
+    let output = within(call.wait_with_output()).await.unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // They are still valid, so there is nothing left to refresh.
+    let refreshed = fixture.with(|auth| auth.refresh_tokens_seen.clone());
+    assert!(refreshed.is_empty(), "{refreshed:?}");
 }

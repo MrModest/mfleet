@@ -948,13 +948,11 @@ async fn faults_use_the_local_name_and_say_where_the_fix_belongs() {
         "{text}"
     );
 
-    // Logins and grants live on the gateway host.
+    // A login runs from here, but other repairs still belong over there.
     for command in ["login", "logout"] {
         let output = client.run(&[command, "m"], 3).await;
         assert!(
-            stderr(&output).ends_with(&format!(
-                "\n  run on the gateway host: mfleet connector {command} mail\n"
-            )),
+            stderr(&output).ends_with(&format!("\n  run on the gateway host: {sops}\n")),
             "{output:?}"
         );
     }

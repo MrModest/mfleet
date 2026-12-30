@@ -1,6 +1,7 @@
 //! Runs connector operations on the gateway named in `config.yml`.
 
 use std::{
+    num::NonZeroU16,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -23,7 +24,7 @@ use mfleet_connectors::{
 };
 use mfleet_secrets::Secrets;
 
-use super::{CallRequest, MAX_REQUEST_BYTES};
+use super::{CallRequest, FinishLogin, LoginStarted, MAX_REQUEST_BYTES, StartLogin};
 use crate::{
     cmd::{CliResult, Failure, ResultExt},
     operations::{Details, Fault, FaultKind, secret_failure},
@@ -33,7 +34,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The gateway allows 15 seconds to connect to a server and 15 to list its
 /// tools, plus the time to decrypt secrets and refresh a login.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// The gateway allows a tool 120 seconds, plus the same overhead.
+/// The gateway allows a tool 120 seconds, plus the same overhead. A login
+/// takes several requests of up to 30 seconds each.
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Everything except RFC 3986 unreserved characters gets percent-encoded.
@@ -207,6 +209,26 @@ impl Remote {
             .await
     }
 
+    pub(crate) async fn start_login(&self, port: u16) -> CliResult<LoginStarted> {
+        let port = NonZeroU16::new(port)
+            .context("could not find a port for the login redirect")
+            .code(Failure::Operation)?;
+        let body = serde_json::to_vec(&StartLogin { port }).code(Failure::Operation)?;
+        self.send(Method::POST, "/login", Some(body), CALL_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn finish_login(&self, id: String, redirect: String) -> CliResult<()> {
+        let body = serde_json::to_vec(&FinishLogin { id, redirect }).code(Failure::Operation)?;
+        self.send(Method::POST, "/login/finish", Some(body), CALL_TIMEOUT)
+            .await
+    }
+
+    /// Returns whether the gateway had tokens to delete.
+    pub(crate) async fn logout(&self) -> CliResult<bool> {
+        self.send(Method::POST, "/logout", None, READ_TIMEOUT).await
+    }
+
     async fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -225,10 +247,15 @@ impl Remote {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
         // A failed call may have done its work, such as sending an email.
-        let may_have_run = if route == "/call" {
-            "\n  The tool may have run. Check before you call it again."
-        } else {
-            ""
+        let may_have_run = match route {
+            "/call" => "\n  The tool may have run. Check before you call it again.",
+            "/login/finish" => {
+                "\n  The login may have succeeded. Check with `mfleet connector show` before you log in again."
+            }
+            "/logout" => {
+                "\n  The tokens may have been deleted. Run the command again to make sure."
+            }
+            _ => "",
         };
         let unreachable = |error: reqwest::Error| {
             let error = if may_have_run.is_empty() || error.is_connect() {

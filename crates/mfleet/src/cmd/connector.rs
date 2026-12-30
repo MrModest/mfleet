@@ -15,10 +15,10 @@ use clap::{CommandFactory, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use mfleet_connectors::{
-    Connector, ConnectorMetadata, Endpoint, HttpEndpoint, Transport,
+    Connector, ConnectorMetadata, Endpoint, Transport,
     cache::ToolSummary,
     mcp::{CallToolResult, ContentBlock, JsonObject, Shutdown, Tool},
-    oauth::{Login, LoginState, Redirect, TokenStore},
+    oauth::LoginState,
 };
 use mfleet_secrets::Secrets;
 use tokio::{
@@ -198,14 +198,17 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             Source::Gateway(remote) => run_async(gateway::show(&remote, refresh))
                 .map_err(|failure| gateway::explain(&remote, failure)),
         },
-        Command::Login { name } => {
-            let target = load_local(&name, "login")?;
-            run_async(login(&target))
-        }
+        Command::Login { name } => match open(&name, None)? {
+            Source::Local(target) => run_async(login(&target)),
+            Source::Gateway(remote) => run_async(gateway::login(&remote))
+                .map_err(|failure| gateway::explain(&remote, failure)),
+        },
         Command::Logout { name } => {
-            let target = load_local(&name, "logout")?;
-            let (_, tokens) = oauth_target(&target)?;
-            let removed = tokens.logout().code(Failure::Operation)?;
+            let removed = match open(&name, None)? {
+                Source::Local(target) => operations::logout(&target)?,
+                Source::Gateway(remote) => run_async(remote.logout())
+                    .map_err(|failure| gateway::explain(&remote, failure))?,
+            };
             let mut stdout = io::stdout().lock();
             if removed {
                 writeln!(stdout, "Logged out of {name}.")
@@ -329,39 +332,6 @@ fn open_source(
     Ok(Source::Local(Box::new(target)))
 }
 
-fn oauth_target(target: &Target) -> CliResult<(&HttpEndpoint, &TokenStore)> {
-    if let Endpoint::Http(endpoint) = &target.endpoint
-        && let Some(tokens) = &target.tokens
-    {
-        return Ok((endpoint, tokens));
-    }
-    Err((
-        Failure::Config,
-        anyhow!(
-            "connector {:?} does not use OAuth{}",
-            target.name,
-            if let Endpoint::Http(_) = target.endpoint {
-                format!("; add `auth: oauth` to {}", target.path.display())
-            } else {
-                String::new()
-            },
-        ),
-    ))
-}
-
-/// Loads a connector for a command that works only where the connector runs.
-fn load_local(name: &str, command: &str) -> CliResult<Target> {
-    let config_dir = config_dir()?;
-    let connector = read_connector(&config_dir, name)?;
-    refuse_gateway(name, &connector, command)?;
-    resolve_target(
-        &config_dir,
-        &Secrets::from_config_dir(&config_dir),
-        name,
-        connector,
-    )
-}
-
 fn refuse_gateway(name: &str, connector: &Connector, command: &str) -> CliResult<()> {
     let Transport::Gateway(gateway) = &connector.transport else {
         return Ok(());
@@ -445,22 +415,27 @@ fn explain(
 const WAIT_FOR_ACCESS_TOKEN: &str = "Never run `mfleet connector access` yourself. Raise the issue with the user and wait for the token.";
 
 /// Describes a fault with what repairs it. `name` is the connector's name on
-/// this host, and `gateway` its name on the gateway if it runs there, in
-/// which case the repair belongs on the gateway host.
+/// this host, and `gateway` its name on the gateway if it runs there. A login
+/// works from this host. Any other repair then belongs on the gateway host.
 fn advise(fault: &Fault, name: &str, gateway: Option<&str>) -> String {
     let there = gateway.unwrap_or(name);
     let on = gateway.map_or("", |_| " on the gateway host");
     let message = &fault.message;
     match fault.kind {
         FaultKind::LoginRequired => format!(
-            "connector {name:?} needs authorization\n  run{on}: mfleet connector login {}",
-            shell_arg(there)
+            "connector {name:?} needs authorization\n  run: mfleet connector login {}",
+            shell_arg(name)
+        ),
+        FaultKind::LoginFailed => format!(
+            "{message}\n  run: mfleet connector login {}",
+            shell_arg(name)
         ),
         // The client wrote the message for a connector the gateway lacks.
         FaultKind::InsufficientScope | FaultKind::ConnectorNotFound => message.clone(),
         FaultKind::InsufficientOauthScope => format!(
-            "{message}\n  Check{on}: auth.oauth.scopes in the connector file, then run: mfleet connector login {}",
-            shell_arg(there)
+            "{message}\n  Check{on}: auth.oauth.scopes in the connector file, then run{}: mfleet connector login {}",
+            gateway.map_or("", |_| " on this host"),
+            shell_arg(name)
         ),
         FaultKind::AccessTokenRequired | FaultKind::ToolNotAllowed => {
             let reason = if fault.kind == FaultKind::ToolNotAllowed {
@@ -817,63 +792,78 @@ fn write_result(result: &CallToolResult, json: bool) -> io::Result<()> {
     stdout.flush()
 }
 
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a login may take. The gateway forgets one after the same time.
+pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Runs the browser login. The authorization server redirects the browser to
-/// a loopback port; on a host without a browser, the user can paste the
-/// address the browser ended up on instead. Only a redirect that belongs to
-/// this login counts, and whichever arrives first wins.
 async fn login(target: &Target) -> CliResult<ExitCode> {
-    let (endpoint, tokens) = oauth_target(target)?;
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("could not listen for the login redirect")
-        .code(Failure::Operation)?;
-    let port = listener.local_addr().code(Failure::Operation)?.port();
-    let redirect_uri =
-        url::Url::parse(&format!("http://127.0.0.1:{port}/callback")).code(Failure::Operation)?;
-    let login = Login::start(endpoint, tokens, redirect_uri)
-        .await
-        .with_context(|| format!("could not start the login to {}", endpoint.config.url))
-        .code(Failure::Connection)?;
-
-    eprintln!(
-        "Open this URL to log in to {}:\n\n  {}\n\nWaiting for the browser. Without one on this host, open the URL elsewhere and paste the address it ends up on here.",
-        target.name,
-        login.url()
-    );
-    open_browser(login.url());
-    let mut pasted = stdin_lines();
-    let retry = |error: anyhow::Error| {
-        (
-            Failure::Authorization,
-            anyhow!(
-                "{error:#}\n  run: mfleet connector login {}",
-                shell_arg(&target.name)
-            ),
-        )
-    };
-    let redirect = timeout(LOGIN_TIMEOUT, async {
-        tokio::select! {
-            redirect = wait_for_redirect(&listener, &login) => redirect,
-            redirect = read_pasted_redirect(&mut pasted, &login) => Ok(redirect),
-        }
+    let listener = listen_for_redirect().await?;
+    let login = operations::start_login(target, port_of(&listener)).await?;
+    let redirect = receive_redirect(&target.name, login.url(), &listener, |candidate| {
+        login.accept(candidate)
     })
-    .await
-    .map_err(|_| {
-        retry(anyhow!(
-            "the login did not finish within {} minutes",
-            LOGIN_TIMEOUT.as_secs() / 60
-        ))
-    })?
-    .code(Failure::Operation)?;
-    login.finish(redirect).await.map_err(retry)?;
+    .await?;
+    login
+        .finish(redirect)
+        .await
+        .map_err(|error| log_in_again(&target.name, &error))?;
     println!("Logged in to {}.", target.name);
     Ok(ExitCode::SUCCESS)
 }
 
+fn log_in_again(name: &str, error: &anyhow::Error) -> (Failure, anyhow::Error) {
+    (
+        Failure::Authorization,
+        anyhow!(
+            "{error:#}\n  run: mfleet connector login {}",
+            shell_arg(name)
+        ),
+    )
+}
+
+async fn listen_for_redirect() -> CliResult<TcpListener> {
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("could not listen for the login redirect")
+        .code(Failure::Operation)
+}
+
+/// Runs the browser's part of a login. The authorization server redirects the
+/// browser to a loopback port; on a host without a browser, the user can paste
+/// the address the browser ended up on instead. Only a redirect that `accept`
+/// takes counts, and whichever arrives first wins.
+async fn receive_redirect<T>(
+    name: &str,
+    url: &str,
+    listener: &TcpListener,
+    accept: impl Fn(&str) -> Result<T>,
+) -> CliResult<T> {
+    eprintln!(
+        "Open this URL to log in to {name}:\n\n  {url}\n\nWaiting for the browser. Without one on this host, open the URL elsewhere and paste the address it ends up on here."
+    );
+    open_browser(url);
+    let mut pasted = stdin_lines();
+    timeout(LOGIN_TIMEOUT, async {
+        tokio::select! {
+            redirect = wait_for_redirect(listener, &accept) => redirect,
+            redirect = read_pasted_redirect(&mut pasted, &accept) => Ok(redirect),
+        }
+    })
+    .await
+    .map_err(|_| {
+        let error = anyhow!(
+            "the login did not finish within {} minutes",
+            LOGIN_TIMEOUT.as_secs() / 60
+        );
+        log_in_again(name, &error)
+    })?
+    .code(Failure::Operation)
+}
+
 /// Answers requests on the loopback port until one is this login's redirect.
-async fn wait_for_redirect(listener: &TcpListener, login: &Login) -> Result<Redirect> {
+async fn wait_for_redirect<T>(
+    listener: &TcpListener,
+    accept: impl Fn(&str) -> Result<T>,
+) -> Result<T> {
     loop {
         let (mut stream, _) = listener
             .accept()
@@ -890,7 +880,7 @@ async fn wait_for_redirect(listener: &TcpListener, login: &Login) -> Result<Redi
             .and_then(|line| line.strip_prefix("GET "))
             .and_then(|rest| rest.split(' ').next())
             .unwrap_or_default();
-        let redirect = login.accept(&format!("http://127.0.0.1:{}{path}", port_of(listener)));
+        let redirect = accept(&format!("http://127.0.0.1:{}{path}", port_of(listener)));
         let (status, body) = match &redirect {
             Ok(_) => ("200 OK", "Login received. You can close this tab."),
             Err(_) => (
@@ -944,15 +934,15 @@ fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
 
 /// Returns the first pasted line that is this login's redirect. Without one
 /// it never returns, so the loopback redirect can still win.
-async fn read_pasted_redirect(
+async fn read_pasted_redirect<T>(
     lines: &mut mpsc::UnboundedReceiver<String>,
-    login: &Login,
-) -> Redirect {
+    accept: impl Fn(&str) -> Result<T>,
+) -> T {
     while let Some(line) = lines.recv().await {
         if line.trim().is_empty() {
             continue;
         }
-        match login.accept(&line) {
+        match accept(&line) {
             Ok(redirect) => return redirect,
             Err(error) => eprintln!(
                 "That is not the redirect for this login ({error:#}). Paste the full URL from the browser's address bar."

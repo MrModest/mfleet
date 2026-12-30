@@ -1,4 +1,4 @@
-//! Shows connectors that run on the gateway.
+//! Shows connectors that run on the gateway, and logs in to them.
 
 use std::{
     io::{self, Write},
@@ -8,11 +8,15 @@ use std::{
 
 use anyhow::anyhow;
 
-use mfleet_connectors::oauth::LoginState;
+use mfleet_connectors::{
+    is_secure_url,
+    oauth::{ExpectedRedirect, LoginState},
+};
+use url::Url;
 
 use super::{
-    CliResult, Failure, ResultExt, advise, metadata_command, metadata_fields, print_tool_help,
-    shell_arg, write_tools,
+    CliResult, Failure, ResultExt, advise, listen_for_redirect, metadata_command, metadata_fields,
+    port_of, print_tool_help, receive_redirect, shell_arg, write_tools,
 };
 use crate::{
     gateway::client::Remote,
@@ -32,6 +36,36 @@ pub(super) fn explain(
         ),
         None => (failure, error),
     }
+}
+
+/// Logs the gateway in. This host only takes the browser's redirect, and the
+/// gateway checks it again and exchanges its code.
+pub(super) async fn login(remote: &Remote) -> CliResult<ExitCode> {
+    let listener = listen_for_redirect().await?;
+    let port = port_of(&listener);
+    let started = remote.start_login(port).await?;
+    // The URL goes to the terminal and to the browser's command line.
+    let (url, expected) = Url::parse(&started.url)
+        .ok()
+        .filter(is_secure_url)
+        .and_then(|url| {
+            let expected = ExpectedRedirect::new(&url, port, started.issuer).ok()?;
+            Some((url, expected))
+        })
+        .ok_or_else(|| {
+            let error = anyhow!(
+                "the gateway {} sent an unusable authorization URL",
+                remote.host
+            );
+            (Failure::Connection, error)
+        })?;
+    let redirect = receive_redirect(&remote.name, url.as_str(), &listener, |candidate| {
+        expected.accept(candidate).map(|_| candidate.to_owned())
+    })
+    .await?;
+    remote.finish_login(started.id, redirect).await?;
+    println!("Logged in to {}.", remote.name);
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(super) async fn tool_help(remote: &Remote, tool: &str, refresh: bool) -> CliResult<ExitCode> {
@@ -116,8 +150,8 @@ fn write_details(out: &mut impl Write, remote: &Remote, details: &Details) -> io
                 "access token due for a refresh, which happens on the next use".to_owned()
             }
             LoginState::LoginRequired => format!(
-                "login required (run on the gateway host: mfleet connector login {})",
-                shell_arg(&remote.connector)
+                "login required (run: mfleet connector login {})",
+                shell_arg(&remote.name)
             ),
         };
         writeln!(out, "Login: {state}")?;
