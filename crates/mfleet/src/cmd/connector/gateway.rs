@@ -3,22 +3,20 @@
 use std::{
     io::{self, Write},
     process::ExitCode,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
-use anyhow::{Context, anyhow};
-use tokio::time::{Instant, timeout_at};
+use anyhow::anyhow;
 
-use mfleet_connectors::{cache::ToolSummary, mcp::Shutdown, oauth::LoginState};
+use mfleet_connectors::oauth::LoginState;
 
 use super::{
     CliResult, Failure, ResultExt, advise, metadata_command, metadata_fields, print_tool_help,
-    search::{CacheUse, Completed, Fix, REFRESH_TIMEOUT},
-    write_tools,
+    shell_arg, write_tools,
 };
 use crate::{
     gateway::client::Remote,
-    operations::{Details, Fault, FaultKind, TransportKind},
+    operations::{Details, Fault, TransportKind},
 };
 
 /// Adds advice to a failure the gateway reported. Failures on this host, such
@@ -119,7 +117,7 @@ fn write_details(out: &mut impl Write, remote: &Remote, details: &Details) -> io
             }
             LoginState::LoginRequired => format!(
                 "login required (run on the gateway host: mfleet connector login {})",
-                remote.connector
+                shell_arg(&remote.connector)
             ),
         };
         writeln!(out, "Login: {state}")?;
@@ -137,75 +135,6 @@ fn age_text(age: Duration) -> String {
     };
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {unit}{plural}")
-}
-
-/// Search's tool list for one gateway connector. The gateway is asked only
-/// when the cached list is missing or old, so a login that has expired there
-/// goes unnoticed until then.
-pub(super) async fn refresh_tools(remote: &Remote, refresh: bool, shutdown: Shutdown) -> Completed {
-    let done = |tools, result| Completed {
-        name: remote.name.clone(),
-        tools,
-        result,
-        cache_used: None,
-        fix: None,
-    };
-    let cached = remote
-        .cache()
-        .ok()
-        .and_then(|cache| cache.read(SystemTime::now()));
-    let cached = match cached {
-        Some(entry) if !refresh && entry.is_fresh() => return done(Some(entry.tools), Ok(())),
-        cached => cached,
-    };
-    let deadline = Instant::now() + REFRESH_TIMEOUT;
-    let outcome = tokio::select! {
-        _ = shutdown.interrupt.cancelled() => Err((Failure::Connection, anyhow!("interrupted"))),
-        result = timeout_at(deadline, remote.fetch_tools()) => result
-            .context("timed out waiting for the gateway")
-            .code(Failure::Connection)
-            .and_then(|result| result),
-    };
-    match outcome {
-        Ok(tools) => done(
-            Some(tools.iter().map(ToolSummary::from).collect()),
-            remote.store(&tools).code(Failure::Operation),
-        ),
-        Err((failure, error)) => Completed {
-            fix: error
-                .downcast_ref::<Fault>()
-                .and_then(|fault| fix(remote, fault)),
-            cache_used: cached.as_ref().map(|entry| CacheUse {
-                age: entry.age,
-                stale: !entry.is_fresh(),
-            }),
-            ..done(cached.map(|entry| entry.tools), Err((failure, error)))
-        },
-    }
-}
-
-/// What repairs a fault, if that is something other than `connector show`.
-fn fix(remote: &Remote, fault: &Fault) -> Option<Fix> {
-    const THERE: &str = "Run on the gateway host";
-    if let Some(command) = &fault.command {
-        return Some(Fix::new(THERE, command));
-    }
-    if fault.prerequisites.is_some() {
-        return Some(Fix::new(
-            "Check",
-            metadata_command(&remote.name, "prerequisites"),
-        ));
-    }
-    (fault.kind == FaultKind::LoginRequired || fault.kind == FaultKind::InsufficientOauthScope)
-        .then(|| {
-            Fix::new(
-                THERE,
-                format!(
-                    "mfleet connector login {}",
-                    super::shell_arg(&remote.connector)
-                ),
-            )
-        })
 }
 
 #[cfg(test)]

@@ -40,7 +40,12 @@ use support::{
     ClientHost, Gateway, all_text, client_entry, mfleet, stderr, stdout, token_hash, write_clients,
 };
 use tempfile::TempDir;
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::Semaphore, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    time::timeout,
+};
 
 const TOKEN: &str = "mfg_test-client-token";
 const PAYLOAD: &str = r#"{"message":"hi"}"#;
@@ -502,6 +507,20 @@ async fn every_rejection_looks_the_same_and_is_logged_with_its_reason() {
         get(&gateway, "/nope", Some("good"), None).await.0,
         StatusCode::NOT_FOUND
     );
+    // Known routes with the wrong method are logged too.
+    for (route, method, allowed) in [
+        (EX, reqwest::Method::POST, "GET,HEAD"),
+        ("/v1/connectors/ex/call", reqwest::Method::GET, "POST"),
+    ] {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client.request(method, format!("{}{route}", gateway.address));
+        let response = request.bearer_auth("good").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()["allow"], allowed);
+    }
+    let line = "client=\"good\" operation=- connector=\"-\" outcome=method_not_allowed";
+    let log = gateway.logged(line).await;
+    assert_eq!(log.matches(line).count(), 2, "{log}");
     // A forged header does not lock out or replace the real address.
     let (status, _) = get(&gateway, EX, Some("good"), Some("192.0.2.10")).await;
     assert_eq!(status, StatusCode::OK);
@@ -869,17 +888,23 @@ async fn faults_use_the_local_name_and_say_where_the_fix_belongs() {
         "{message}"
     );
     assert!(error("c").await.contains("gateways cannot be chained"));
-    assert_eq!(
-        error("n").await,
-        format!(
-            "error: the gateway {} has no connector \"nope\"\n  Check: `connector` in {}\n",
-            gateway.address,
-            client.dir.path().join("connectors/n.yml").display()
-        )
+    let missing = format!("the gateway {} has no connector \"nope\"", gateway.address);
+    let check = format!(
+        "  Check: `connector` in {}\n",
+        client.dir.path().join("connectors/n.yml").display()
     );
+    assert_eq!(error("n").await, format!("error: {missing}\n{check}"));
+    // The gateway answered, so it is reachable.
+    let show = client.run(&["show", "n"], 3).await;
+    assert!(
+        stdout(&show).ends_with("Gateway reachable: yes\n"),
+        "{show:?}"
+    );
+    assert_eq!(stderr(&show), format!("error: {missing}\n{check}"));
 
     let search = client.run(&["search", "x"], 3).await;
     let text = stdout(&search);
+    assert!(text.contains(&format!("  n: {missing} {check}")), "{text}");
     assert!(text.contains("  m: on the gateway: secret"), "{text}");
     assert!(
         text.contains(&format!("    Run on the gateway host: {sops}\n")),
@@ -994,6 +1019,13 @@ async fn the_token_never_follows_a_redirect_and_odd_answers_exit_four() {
                 any(|| async { (StatusCode::BAD_GATEWAY, "bad gateway") }),
             )
             .route(
+                "/v1/connectors/json/{*rest}",
+                any(|| async {
+                    let error = json!({"kind": "error", "message": "proxy timed out"});
+                    (StatusCode::BAD_GATEWAY, axum::Json(error))
+                }),
+            )
+            .route(
                 "/v1/connectors/quotes/{*rest}",
                 any(|headers: axum::http::HeaderMap| async move {
                     let quoted = headers["authorization"].to_str().unwrap().to_owned();
@@ -1010,15 +1042,17 @@ async fn the_token_never_follows_a_redirect_and_odd_answers_exit_four() {
         ("moved", "answered HTTP 307"),
         ("html", "did not answer like an mfleet gateway"),
         ("down", "answered HTTP 502"),
+        // A proxy's JSON is not a fault, even with a `kind`.
+        ("json", "answered HTTP 502"),
         ("quotes", "on the gateway: Bearer [redacted]"),
     ] {
         client.gateway_connector(name, name);
         let output = client.run(&["call", name, "echo", "{}"], 4).await;
         assert!(stderr(&output).contains(expected), "{output:?}");
-        // Only these two answers leave open whether the tool ran.
+        // Only these answers leave open whether the tool ran.
         assert_eq!(
             stderr(&output).contains("The tool may have run."),
-            name == "html" || name == "down",
+            ["html", "down", "json"].contains(&name),
             "{output:?}"
         );
     }
@@ -1095,6 +1129,132 @@ async fn payloads_are_limited_to_sixteen_mebibytes() {
         .await;
 }
 
+#[tokio::test]
+async fn call_bodies_must_be_json() {
+    let host = gateway_host(&[("ex", EXAMPLE)]);
+    let gateway = start(&host, &[]).await;
+    let body = r#"{"tool":"echo","arguments":{"text":"hi"}}"#;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (kind, body, accepted) in [
+        (Some("application/json"), body, true),
+        (Some("Application/JSON; charset=utf-8"), body, true),
+        (Some("application/problem+json"), body, true),
+        (Some("text/plain"), body, false),
+        (Some("application/jsonp"), body, false),
+        (None, body, false),
+        (Some("application/json"), r#"{"tool":"secret""#, false),
+        (Some("application/json"), r#"{"tool":"secret"}"#, false),
+    ] {
+        let mut request = client
+            .post(format!("{}/v1/connectors/ex/call", gateway.address))
+            .bearer_auth(TOKEN)
+            .body(body);
+        if let Some(kind) = kind {
+            request = request.header("content-type", kind);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let answer = response.text().await.unwrap();
+        if accepted {
+            assert_eq!(status, StatusCode::OK, "{kind:?} {answer}");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind:?}");
+            assert_eq!(
+                answer, r#"{"kind":"usage","message":"invalid request body"}"#,
+                "{kind:?} {body}"
+            );
+        }
+    }
+    let log = gateway.logged("outcome=usage").await;
+    assert!(!log.contains("secret"), "{log}");
+}
+
+/// When nobody reads the log, requests wait for their own line, but the
+/// server's thread must stay free for timers, signals and other connections.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_log_does_not_block_the_server() {
+    let host = gateway_host(&[("ex", EXAMPLE)]);
+    let dir = host.path();
+    let mut child = mfleet(dir, &dir.join("state"), &dir.join("cache"))
+        .args(["service", "gateway", "start", "--listen", "127.0.0.1:0"])
+        .spawn()
+        .unwrap();
+    // Held open and not read after the first line, so the pipe fills up.
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    log.read_line(&mut line).await.unwrap();
+    let address = line
+        .trim()
+        .split_once("listening on ")
+        .unwrap()
+        .1
+        .to_owned();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let long = format!("{address}/v1/connectors/{}/metadata", "x".repeat(8000));
+    let mut stalled = false;
+    for _ in 0..200 {
+        let request = client.get(&long).bearer_auth(TOKEN).send();
+        if timeout(Duration::from_secs(2), request).await.is_err() {
+            stalled = true;
+            break;
+        }
+    }
+    assert!(stalled, "the log never filled up");
+
+    // One request for each place that logs outside an operation.
+    let ex = format!("{address}{EX}");
+    for request in [
+        client.get(&ex),
+        client.get(format!("{address}/nope")).bearer_auth(TOKEN),
+        client.post(&ex).bearer_auth(TOKEN),
+    ] {
+        let request = timeout(Duration::from_millis(300), request.send()).await;
+        assert!(request.is_err(), "it did not wait for its log line");
+        // The server itself answers a malformed request, without logging.
+        let mut stream = TcpStream::connect(address.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        stream.write_all(b"junk\r\n\r\n").await.unwrap();
+        let mut answer = [0; 12];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut answer))
+            .await
+            .expect("the server's thread is blocked")
+            .unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 400");
+    }
+
+    // The signal still closes the listener.
+    let pid = child.id().unwrap().to_string();
+    let kill = tokio::process::Command::new("kill").arg(pid).status().await;
+    assert!(kill.unwrap().success());
+    timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(address.trim_start_matches("http://"))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the signal was not handled");
+}
+
+/// Kills the fixture's process group if the test fails.
+#[cfg(target_os = "linux")]
+struct KillOnFailure(String);
+
+#[cfg(target_os = "linux")]
+impl Drop for KillOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", self.0)])
+                .status();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stopping_the_gateway_stops_running_connectors() {
@@ -1103,7 +1263,13 @@ async fn stopping_the_gateway_stops_running_connectors() {
     }
     let upstream = upstream().await;
     let stdio = format!("type: mcp\ncommand: python3\nargs: ['{STDIO_FIXTURE}', hang]\n");
-    for signal in ["-TERM", "-INT"] {
+    // The fixture ignores SIGTERM, so a clean stop takes several seconds. A
+    // second signal kills it at once.
+    for (signals, limit) in [
+        (&["-TERM"][..], 27),
+        (&["-INT"], 27),
+        (&["-TERM", "-TERM"], 3),
+    ] {
         let host = gateway_host(&[("hang", &stdio), ("http", &upstream.yaml())]);
         let mut gateway = start(&host, &[]).await;
         let Some(client) = ClientHost::new(&gateway.address, TOKEN) else {
@@ -1134,10 +1300,32 @@ async fn stopping_the_gateway_stops_running_connectors() {
         .await
         .unwrap();
 
-        gateway.signal(signal).await;
-        assert_eq!(gateway.wait().await.code(), Some(0));
         let leader = pids.split_whitespace().next().unwrap();
-        assert!(!Path::new("/proc").join(leader).exists());
+        let _cleanup = KillOnFailure(leader.to_owned());
+
+        for (index, signal) in signals.iter().enumerate() {
+            if index > 0 {
+                // Let the gateway see the first signal before the next one.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            gateway.signal(signal).await;
+        }
+        let status = timeout(Duration::from_secs(limit), gateway.wait()).await;
+        assert_eq!(status.expect("it stopped too slowly").code(), Some(0));
+        for (index, pid) in pids.split_whitespace().enumerate() {
+            let ps = tokio::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .await
+                .unwrap();
+            let state = stdout(&ps);
+            let state = state.trim();
+            // Whoever adopts the server's child may not have reaped it yet.
+            assert!(
+                state.is_empty() || (index > 0 && state.starts_with('Z')),
+                "process {pid} is still running ({state})"
+            );
+        }
         for child in [hanging, slow] {
             let output = child.wait_with_output().await.unwrap();
             assert_eq!(output.status.code(), Some(4), "{output:?}");

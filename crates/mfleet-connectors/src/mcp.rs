@@ -603,14 +603,14 @@ impl Redactor {
             return Ok(reply);
         }
         let mut json = serde_json::to_value(&reply).context("could not check the reply")?;
-        if !self.value(&mut json) {
+        if !self.redact_json(&mut json) {
             return Ok(reply);
         }
         serde_json::from_value(json).context("could not redact the reply")
     }
 
     /// Redacts strings and object keys in place; returns whether anything changed.
-    fn value(&self, value: &mut Value) -> bool {
+    pub fn redact_json(&self, value: &mut Value) -> bool {
         match value {
             Value::String(text) => match self.text(text) {
                 Some(redacted) => {
@@ -621,13 +621,13 @@ impl Redactor {
             },
             Value::Array(items) => items
                 .iter_mut()
-                .fold(false, |changed, item| self.value(item) | changed),
+                .fold(false, |changed, item| self.redact_json(item) | changed),
             Value::Object(map) => {
                 let mut changed = false;
                 *map = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut item)| {
-                        changed |= self.value(&mut item);
+                        changed |= self.redact_json(&mut item);
                         match self.text(&key) {
                             Some(key) => {
                                 changed = true;

@@ -258,11 +258,10 @@ impl Remote {
             ));
         }
         // A proxy in front of the gateway may answer with anything.
-        let body: Option<Value> = serde_json::from_slice(&body).ok();
-        let body = body
-            .map(|body| self.redactor.scrub(body))
-            .transpose()
-            .code(Failure::Operation)?;
+        let mut body: Option<Value> = serde_json::from_slice(&body).ok();
+        if let Some(body) = &mut body {
+            self.redactor.redact_json(body);
+        }
         if status == StatusCode::OK {
             return body
                 .and_then(|body| serde_json::from_value(body).ok())
@@ -271,17 +270,22 @@ impl Remote {
                 })
                 .code(Failure::Connection);
         }
-        let fault: Option<Fault> = body.and_then(|body| serde_json::from_value(body).ok());
+        // The gateway sends every fault as a 422. JSON with another status is a
+        // proxy's, and any `kind` in it means something else.
+        let fault: Option<Fault> = body
+            .filter(|_| status == StatusCode::UNPROCESSABLE_ENTITY)
+            .and_then(|body| serde_json::from_value(body).ok());
         Err(match fault {
-            Some(fault) if fault.kind == FaultKind::ConnectorNotFound => (
-                Failure::Config,
-                anyhow!(
-                    "the gateway {host} has no connector {:?}\n  Check: `connector` in {}",
-                    self.connector,
-                    self.path.display()
-                ),
-            ),
-            Some(fault) => (fault.failure(), fault.into()),
+            Some(mut fault) => {
+                if fault.kind == FaultKind::ConnectorNotFound {
+                    fault.message = format!(
+                        "the gateway {host} has no connector {:?}\n  Check: `connector` in {}",
+                        self.connector,
+                        self.path.display()
+                    );
+                }
+                (fault.failure(), fault.into())
+            }
             None => {
                 // A proxy answers 5xx when it gives up on the gateway.
                 let advice = if status.is_server_error() {

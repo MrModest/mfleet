@@ -453,11 +453,14 @@ fn advise(fault: &Fault, name: &str, gateway: Option<&str>) -> String {
     let message = &fault.message;
     match fault.kind {
         FaultKind::LoginRequired => format!(
-            "connector {name:?} needs authorization\n  run{on}: mfleet connector login {there}"
+            "connector {name:?} needs authorization\n  run{on}: mfleet connector login {}",
+            shell_arg(there)
         ),
-        FaultKind::InsufficientScope => message.clone(),
+        // The client wrote the message for a connector the gateway lacks.
+        FaultKind::InsufficientScope | FaultKind::ConnectorNotFound => message.clone(),
         FaultKind::InsufficientOauthScope => format!(
-            "{message}\n  Check{on}: auth.oauth.scopes in the connector file, then run: mfleet connector login {there}"
+            "{message}\n  Check{on}: auth.oauth.scopes in the connector file, then run: mfleet connector login {}",
+            shell_arg(there)
         ),
         FaultKind::AccessTokenRequired | FaultKind::ToolNotAllowed => {
             let reason = if fault.kind == FaultKind::ToolNotAllowed {
@@ -698,7 +701,7 @@ async fn show(target: &mut Target, shutdown: Shutdown) -> CliResult<ExitCode> {
             LoginState::LoginRequired => {
                 format!(
                     "login required (run: mfleet connector login {})",
-                    target.name
+                    shell_arg(&target.name)
                 )
             }
         };
@@ -844,7 +847,10 @@ async fn login(target: &Target) -> CliResult<ExitCode> {
     let retry = |error: anyhow::Error| {
         (
             Failure::Authorization,
-            anyhow!("{error:#}\n  run: mfleet connector login {}", target.name),
+            anyhow!(
+                "{error:#}\n  run: mfleet connector login {}",
+                shell_arg(&target.name)
+            ),
         )
     };
     let redirect = timeout(LOGIN_TIMEOUT, async {

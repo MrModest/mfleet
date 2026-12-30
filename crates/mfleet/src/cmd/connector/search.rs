@@ -1,3 +1,4 @@
+mod gateway;
 mod ranking;
 
 use std::{
@@ -23,12 +24,12 @@ use mfleet_secrets::Secrets;
 
 use super::{
     CliResult, Failure, ResultExt, Shutdown, Source, config_dir, connect, connector_failure,
-    gateway, metadata_command, open_source, shell_arg,
+    metadata_command, open_source, shell_arg,
 };
 use crate::operations::{Fault, SecretsFix, Target, prerequisites_for};
 
 const PARALLEL_REFRESHES: usize = 8;
-pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize)]
 struct Match<'a> {
@@ -102,17 +103,17 @@ impl Search {
     }
 }
 
-pub(super) struct Completed {
-    pub(super) name: String,
-    pub(super) tools: Option<Vec<ToolSummary>>,
-    pub(super) result: CliResult<()>,
-    pub(super) cache_used: Option<CacheUse>,
-    pub(super) fix: Option<Fix>,
+struct Completed {
+    name: String,
+    tools: Option<Vec<ToolSummary>>,
+    result: CliResult<()>,
+    cache_used: Option<CacheUse>,
+    fix: Option<Fix>,
 }
 
-pub(super) struct CacheUse {
-    pub(super) age: Duration,
-    pub(super) stale: bool,
+struct CacheUse {
+    age: Duration,
+    stale: bool,
 }
 
 pub(super) async fn run(
@@ -392,13 +393,12 @@ fn check_login(target: &Target) -> CliResult<()> {
 const LOGIN_REQUIRED: &str = "login required: no valid authorization is stored";
 
 fn connector_reason(kind: Failure, error: &anyhow::Error) -> String {
+    if let Some(fault) = error.downcast_ref::<Fault>() {
+        return gateway::reason(fault);
+    }
     match kind {
         // The error carries the fix, which has a field of its own.
-        Failure::Authorization if error.is::<Fault>() => {
-            format!("on the gateway: {LOGIN_REQUIRED}")
-        }
         Failure::Authorization => LOGIN_REQUIRED.into(),
-        _ if error.is::<Fault>() => format!("on the gateway: {}", problem_reason(error)),
         _ => problem_reason(error),
     }
 }
@@ -423,13 +423,13 @@ fn problem_reason(error: &anyhow::Error) -> String {
 
 /// What would repair a problem. The text format puts `verb` in front; `--json`
 /// has the text alone, a command wherever one exists.
-pub(super) struct Fix {
+struct Fix {
     verb: &'static str,
     text: String,
 }
 
 impl Fix {
-    pub(super) fn new(verb: &'static str, text: impl Into<String>) -> Self {
+    fn new(verb: &'static str, text: impl Into<String>) -> Self {
         Self {
             verb,
             text: text.into(),

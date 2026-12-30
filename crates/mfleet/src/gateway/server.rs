@@ -15,18 +15,19 @@ use std::{
 use anyhow::{Context, anyhow};
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{
         ConnectInfo, DefaultBodyLimit, Path as UrlPath, Request, State,
-        rejection::{JsonRejection, PathRejection},
+        rejection::{BytesRejection, PathRejection},
     },
-    http::{StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use ipnet::IpNet;
 use serde::Serialize;
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, task::spawn_blocking, time::timeout};
 
 use mfleet_connectors::{Connector, ConnectorMetadata, Endpoint, Transport, mcp::Shutdown};
 use mfleet_secrets::Secrets;
@@ -88,7 +89,8 @@ async fn run(listen: SocketAddr, server: Shared) -> CliResult<()> {
         .with_context(|| format!("could not listen on {listen}"))
         .code(Failure::Operation)?;
     let address = listener.local_addr().code(Failure::Operation)?;
-    write_log(&format!("listening on http://{address}"));
+    // Off this thread and not awaited, so a stalled stderr cannot hold up signals.
+    spawn_blocking(move || write_log(&format!("listening on http://{address}")));
 
     let shutdown = server.shutdown.clone();
     let stop = shutdown.interrupt.clone();
@@ -103,13 +105,15 @@ async fn run(listen: SocketAddr, server: Shared) -> CliResult<()> {
             received.context("could not receive shutdown signal").code(Failure::Operation)?
         }
     };
-    write_log("shutting down");
     shutdown.interrupt.cancel();
+    let logged = spawn_blocking(|| write_log("shutting down"));
     tokio::select! {
         _ = timeout(SHUTDOWN_GRACE, &mut serving) => {}
         // A second signal kills stdio servers instead of waiting for them.
         _ = signal() => shutdown.force.cancel(),
     }
+    // Stopping the runtime could drop the line if it has not been written yet.
+    let _ = timeout(Duration::from_secs(1), logged).await;
     Ok(())
 }
 
@@ -118,7 +122,8 @@ fn routes(server: Shared) -> Router {
         .route("/{name}", get(connector_details))
         .route("/{name}/metadata", get(connector_metadata))
         .route("/{name}/tools", get(connector_tools))
-        .route("/{name}/call", post(connector_call));
+        .route("/{name}/call", post(connector_call))
+        .method_not_allowed_fallback(wrong_method);
     Router::new()
         .nest("/v1/connectors", connectors)
         .fallback(unknown_route)
@@ -136,27 +141,14 @@ async fn authenticate(
 ) -> Response {
     let started = Instant::now();
     let headers = request.headers().clone();
-    let checked = tokio::task::spawn_blocking(move || {
+    let checked = spawn_blocking(move || {
         clients::authenticate(
             &server.config_dir,
             peer.ip(),
             &server.trusted_proxies,
             &headers,
         )
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(clients::Rejection {
-            client: None,
-            reason: "the check did not finish".into(),
-        })
-    });
-    match checked {
-        Ok(client) => {
-            request.extensions_mut().insert(Caller { client, started });
-            next.run(request).await
-        }
-        Err(rejection) => {
+        .map_err(|rejection| {
             write_log(&format!(
                 "client={} peer={} outcome=rejected reason={:?} duration_ms={}",
                 rejection
@@ -166,14 +158,24 @@ async fn authenticate(
                 rejection.reason,
                 started.elapsed().as_millis(),
             ));
-            StatusCode::UNAUTHORIZED.into_response()
-        }
-    }
+        })
+    })
+    .await;
+    let Ok(Ok(client)) = checked else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    request.extensions_mut().insert(Caller { client, started });
+    next.run(request).await
 }
 
-async fn unknown_route(Extension(caller): Extension<Caller>) -> Response {
-    caller.log("-", "-", "unknown_route");
-    StatusCode::NOT_FOUND.into_response()
+async fn unknown_route(Extension(caller): Extension<Caller>) -> StatusCode {
+    let _ = spawn_blocking(move || caller.log("-", "-", "unknown_route")).await;
+    StatusCode::NOT_FOUND
+}
+
+async fn wrong_method(Extension(caller): Extension<Caller>) -> StatusCode {
+    let _ = spawn_blocking(move || caller.log("-", "-", "method_not_allowed")).await;
+    StatusCode::METHOD_NOT_ALLOWED
 }
 
 impl Caller {
@@ -187,7 +189,7 @@ impl Caller {
     }
 }
 
-/// One line on stderr. Unlike `eprintln!`, it does not panic, which would
+/// One line on stderr, which may block, so call it off the server's thread. Unlike `eprintln!`, it does not panic, which would
 /// stop the release build, when stderr is closed.
 fn write_log(line: &str) {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -236,12 +238,16 @@ async fn connector_call(
     State(server): State<Shared>,
     Extension(caller): Extension<Caller>,
     name: Name,
-    request: Result<Json<CallRequest>, JsonRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     respond(server, caller, "call", name, move |server, name| {
-        // The rejection can quote the body, so it is not passed on.
-        let Json(request) =
-            request.map_err(|_| Fault::new(FaultKind::Usage, "invalid request body"))?;
+        // A parse error can quote the body, so it is not passed on.
+        let request: CallRequest = body
+            .ok()
+            .filter(|_| is_json(&headers))
+            .and_then(|body| serde_json::from_slice(&body).ok())
+            .ok_or_else(|| Fault::new(FaultKind::Usage, "invalid request body"))?;
         let connector = load(server, name)?;
         // Before the secrets file is decrypted or the server is contacted.
         if connector.require_access_token {
@@ -259,6 +265,20 @@ async fn connector_call(
     .await
 }
 
+/// Whether the content type is JSON, as axum's own extractor defines it.
+fn is_json(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let kind = value.split(';').next().unwrap_or_default();
+    let kind = kind.trim().to_ascii_lowercase();
+    kind.strip_prefix("application/")
+        .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+}
+
 const NO_METADATA: ConnectorMetadata = ConnectorMetadata {
     source: None,
     prerequisites: None,
@@ -273,7 +293,7 @@ async fn respond<T: Serialize>(
     name: Name,
     work: impl FnOnce(&Server, &str) -> Result<T, Fault> + Send + 'static,
 ) -> Response {
-    let task = tokio::task::spawn_blocking(move || {
+    let task = spawn_blocking(move || {
         let name = name.map(|UrlPath(name)| name).unwrap_or_default();
         let result = work(&server, &name).and_then(|value| {
             serde_json::to_vec(&value)
