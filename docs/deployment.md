@@ -4,7 +4,7 @@ This page runs the [gateway](cli.md#gateway) in a container behind [Caddy](https
 
 ## The image
 
-The [Dockerfile](../Dockerfile) builds a release binary and puts it in a small Debian image with `sops` and CA certificates. It supports amd64 and arm64. The container runs as the user `mfleet` with UID and GID 10001, and by default it runs:
+The [Dockerfile](../Dockerfile) builds a release binary and puts it in a small Debian image with `sops` and CA certificates. It supports amd64 and arm64. The container runs as the user `mfleet` with UID and GID 10001, unless you [choose another user](#run-as-another-user). By default it runs:
 
 ```sh
 mfleet service gateway start --listen 0.0.0.0:8437
@@ -150,9 +150,41 @@ The log says that every request will be rejected until `clients.yml` exists. Edi
 
 ### State
 
-The gateway cannot save OAuth logins and access grants without a writable state directory. New named volumes take over the ownership that the image sets. If you mount a host directory instead, make UID 10001 its owner.
+The gateway cannot save OAuth logins and access grants without a writable state directory. New named volumes take over the ownership that the image sets. If you mount a host directory instead, make the container's user its owner.
 
 Keep the `state` volume when you replace the container. `docker compose down` keeps it, and `docker compose down -v` deletes it along with every login. Do not share or sync it between hosts, because OAuth servers may replace the refresh token on each use, and a second copy would then stop working. Deleting `cache` loses nothing.
+
+### Run as another user
+
+The container can run as any user, for example an existing `apps` user on the server that runs all your containers. It never needs root. That user must own the age key and the directories that mfleet writes to, so use host directories instead of the `state` and `cache` volumes. New named volumes belong to UID 10001, and another user cannot write to them.
+
+Run this next to `compose.yml`:
+
+```sh
+mkdir -p state cache
+sudo chown "$(id -u apps):$(id -g apps)" state cache age-key.txt
+sudo chmod 700 state cache
+sudo chmod 400 age-key.txt
+printf 'MFLEET_UID=%s\nMFLEET_GID=%s\n' "$(id -u apps)" "$(id -g apps)" >> .env
+```
+
+Compose reads `.env` from the same directory. Create `state` and `cache` before the first start, because Docker creates missing ones as root. Then change the gateway service:
+
+```yaml
+    user: "${MFLEET_UID:?}:${MFLEET_GID:?}"
+    working_dir: /tmp
+    environment:
+      HOME: /tmp
+      SOPS_AGE_KEY_FILE: /run/secrets/age_key
+    volumes:
+      - ./config:/etc/mfleet:ro
+      - ./state:/var/lib/mfleet
+      - ./cache:/var/cache/mfleet
+```
+
+Remove `state` and `cache` from the `volumes` list at the end of the file. The home directory in the image belongs to UID 10001, so `HOME` and `working_dir` point to `/tmp`. Only stdio connectors use them, and what they write there is lost when the container is replaced.
+
+`docker compose exec` uses the same user, so the other commands on this page stay the same. Logins and grants in an existing `state` volume do not move to the new directory by themselves. Log in again, or copy the files and give them to the new user.
 
 ### The client's address
 
@@ -219,7 +251,7 @@ There is no browser in the container, so:
 2. The browser ends up on an address that starts with `http://127.0.0.1:` and cannot load it. That is expected.
 3. Copy the whole address from the address bar, paste it into the terminal and press Enter. You have 5 minutes.
 
-The login is saved in the `state` volume. It needs `secrets.sops.yml` to exist and to be encrypted with an age key, even if the connector uses no secret.
+The login is saved in the state directory. It needs `secrets.sops.yml` to exist and to be encrypted with an age key, even if the connector uses no secret.
 
 Grants for connectors with `require_access_token: true` are also made in the container, with `docker compose exec gateway mfleet connector access <connector>`.
 
@@ -266,7 +298,7 @@ The gateway writes its log to stderr, one line per request, so Docker keeps it:
 docker compose logs -f gateway
 ```
 
-The stderr of stdio connectors goes to files in the state volume instead:
+The stderr of stdio connectors goes to files in the state directory instead:
 
 ```sh
 docker compose exec gateway tail /var/lib/mfleet/logs/everything.log
