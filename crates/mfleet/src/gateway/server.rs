@@ -189,8 +189,9 @@ impl Caller {
     }
 }
 
-/// One line on stderr, which may block, so call it off the server's thread. Unlike `eprintln!`, it does not panic, which would
-/// stop the release build, when stderr is closed.
+/// One line on stderr, which may block, so call it off the server's thread.
+/// Unlike `eprintln!`, it does not panic, which would stop the release build,
+/// when stderr is closed.
 fn write_log(line: &str) {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let _ = writeln!(io::stderr().lock(), "{now} {line}");

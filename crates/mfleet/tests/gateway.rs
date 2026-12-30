@@ -288,6 +288,15 @@ async fn gateway_connectors_behave_like_local_ones() {
     assert!(!log.contains("hi") && !log.contains("echo"), "{log}");
 }
 
+/// Changes a client's cached tool list for a connector.
+fn edit_cache(client: &ClientHost, name: &str, change: impl FnOnce(&mut Value)) {
+    let file = format!("cache/connector-tools-v1/{name}.json");
+    let file = client.dir.path().join(file);
+    let mut entry = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    change(&mut entry);
+    fs::write(file, entry.to_string()).unwrap();
+}
+
 #[tokio::test]
 async fn cached_tools_need_no_gateway_and_refresh_does() {
     let upstream = upstream().await;
@@ -305,7 +314,20 @@ async fn cached_tools_need_no_gateway_and_refresh_does() {
     assert!(show.contains("Tools (cached "), "{show}");
     assert!(show.contains(" ago; --refresh fetches them again):\n  echo  Echo a message.\n"));
     client.run(&["call", "inbox", "echo", "--help"], 0).await;
+    client.run(&["search", "echo"], 0).await;
     assert_eq!(upstream.requests(), before);
+    client.run(&["search", "echo", "--refresh"], 0).await;
+    assert!(upstream.requests() > before);
+    // Help for a tool that is newer than the cached list fetches the list.
+    edit_cache(&client, "inbox", |entry| {
+        let tools = entry["tools"].as_array_mut().unwrap();
+        tools.retain(|tool| tool["name"] != "echo");
+        assert_eq!(tools.len(), 1);
+    });
+    let before = upstream.requests();
+    client.run(&["call", "inbox", "echo", "--help"], 0).await;
+    assert!(upstream.requests() > before);
+    let before = upstream.requests();
     let show = stdout(&client.run(&["show", "inbox", "--refresh"], 0).await);
     assert!(show.contains("\nTools:\n"), "{show}");
     assert!(upstream.requests() > before);
@@ -347,6 +369,17 @@ async fn cached_tools_need_no_gateway_and_refresh_does() {
     assert_eq!(problem["fix"], "mfleet connector show inbox");
     assert!(problem["reason"].as_str().unwrap().contains(&unreachable));
     assert!(problem["cached_age_seconds"].is_u64());
+    let search = client.run(&["search", "echo", "--refresh"], 0).await;
+    assert!(
+        stdout(&search).contains("    Used cached tools ("),
+        "{search:?}"
+    );
+    edit_cache(&client, "inbox", |entry| entry["fetched_at"] = json!(1));
+    let search = client.run(&["search", "echo"], 0).await;
+    assert!(
+        stdout(&search).contains("    Used stale cached tools ("),
+        "{search:?}"
+    );
     fs::remove_dir_all(client.dir.path().join("cache")).unwrap();
     let search = client.run(&["search", "echo"], 4).await;
     assert!(stdout(&search).contains("  inbox: could not reach the gateway"));
@@ -1057,6 +1090,40 @@ async fn the_token_never_follows_a_redirect_and_odd_answers_exit_four() {
         );
     }
     assert_eq!(visits.load(Ordering::SeqCst), 0);
+}
+
+/// Plain HTTP is allowed only to loopback. A proxy would get the token in
+/// the clear, and it could be on another host.
+#[tokio::test]
+async fn the_token_never_goes_through_a_proxy_without_tls() {
+    let host = gateway_host(&[("ex", EXAMPLE)]);
+    let gateway = start(&host, &[]).await;
+    let Some(client) = ClientHost::new(&gateway.address, TOKEN) else {
+        return;
+    };
+    client.gateway_connector("ex", "ex");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let visits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&visits);
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let output = client
+        .command(&["call", "ex", "echo", r#"{"text":"hi"}"#])
+        .env("HTTP_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        // The shared helper sets it, which would hide the problem.
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(visits.load(Ordering::SeqCst), 0, "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(stdout(&output), "hi\n");
 }
 
 #[tokio::test]
