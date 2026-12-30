@@ -264,7 +264,7 @@ The grant file is `<state dir>/access-tokens.yml`, alongside [the OAuth token fi
 
 ## Gateway
 
-A gateway is an mfleet host that runs connectors for other hosts. The connectors' secrets and OAuth logins stay on the gateway host. See [ADR 0003](adr/0003-gateway.md) for the design.
+A gateway is an mfleet host that runs connectors for other hosts. The connectors' secrets and OAuth logins stay on the gateway host. See [ADR 0003](adr/0003-gateway.md) for the design and [Deploy a gateway with Docker](deployment.md) to run one in a container.
 
 ### Set up a client
 
