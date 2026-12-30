@@ -347,12 +347,13 @@ impl Approvals {
             message_id: Value::Null,
             answer,
         };
-        let mut message = prompt
+        let message = prompt
             .bot
             .request("sendMessage", body, REQUEST_TIMEOUT)
             .await
             .map_err(|error| error.message)?;
-        prompt.message_id = message["message_id"].take();
+        // Not `take`: mutable indexing panics unless this is an object.
+        prompt.message_id = message["message_id"].clone();
         prompt.bot.start_polling();
         Ok(prompt)
     }
@@ -521,6 +522,16 @@ mod tests {
             let secret = BOT_TOKEN.split_once(':').unwrap().1;
             assert!(!error.contains(secret), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_an_unexpected_shape_does_not_panic() {
+        let app = axum::Router::new().fallback(|| async { r#"{"ok":true,"result":true}"# });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let prompt = Approvals::default().ask(bot(&url, OWNER), "x".into()).await;
+        assert_eq!(prompt.ok().unwrap().message_id, Value::Null);
     }
 
     #[tokio::test]
