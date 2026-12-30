@@ -19,14 +19,13 @@ use mfleet_connectors::{
     Connector, ConnectorMetadata, Transport,
     cache::ToolCache,
     mcp::{CallToolResult, JsonObject, Redactor, Tool, request_cause},
-    template::Template,
 };
 use mfleet_secrets::Secrets;
 
-use super::{CallRequest, MAX_REQUEST_BYTES};
+use super::{AccessAnswer, AccessStarted, CallRequest, MAX_REQUEST_BYTES};
 use crate::{
     cmd::{CliResult, Failure, ResultExt},
-    operations::{Details, Fault, FaultKind, secret_failure},
+    operations::{Details, Fault, FaultKind, access::AccessRequest, secret_setting},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,6 +34,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The gateway allows a tool 120 seconds, plus the same overhead.
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// The gateway answers a wait within 15 seconds.
+const ACCESS_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Everything except RFC 3986 unreserved characters gets percent-encoded.
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -90,22 +91,9 @@ impl Remote {
         let host = parse_host(&settings.host)
             .with_context(|| format!("invalid gateway.host in {}", file.display()))
             .code(Failure::Config)?;
-        // The value may be the token itself, so no error quotes it.
-        let key = Template::parse(&settings.token)
-            .ok()
-            .and_then(|token| token.as_secret().map(str::to_owned))
-            .with_context(|| {
-                format!(
-                    "gateway.token in {} must be exactly one ${{secret:...}} reference, not a literal value",
-                    file.display()
-                )
-            })
-            .code(Failure::Config)?;
-        let token = secrets
-            .get(&key)
-            .map_err(|error| secret_failure(secrets, error))?;
+        let token = secret_setting(config_dir, secrets, "gateway.token", &settings.token)?;
         let mut authorization = HeaderValue::try_from(format!("Bearer {token}"))
-            .map_err(|_| anyhow!("secret {key:?} is not a valid gateway token"))
+            .map_err(|_| anyhow!("the secret that gateway.token refers to is not a valid token"))
             .code(Failure::Config)?;
         authorization.set_sensitive(true);
 
@@ -204,6 +192,21 @@ impl Remote {
             ));
         }
         self.send(Method::POST, "/call", Some(body), CALL_TIMEOUT)
+            .await
+    }
+
+    /// Asks the gateway's owner for an access token.
+    pub(crate) async fn request_access(&self, request: &AccessRequest) -> CliResult<AccessStarted> {
+        let body = serde_json::to_vec(request).code(Failure::Operation)?;
+        self.send(Method::POST, "/access", Some(body), READ_TIMEOUT)
+            .await
+    }
+
+    /// Waits a few seconds for the owner's answer. The caller asks again
+    /// while it is pending.
+    pub(crate) async fn wait_for_access(&self, id: &str) -> CliResult<AccessAnswer> {
+        let route = format!("/access/{}", utf8_percent_encode(id, PATH_SEGMENT));
+        self.send(Method::POST, &route, None, ACCESS_WAIT_TIMEOUT)
             .await
     }
 
@@ -306,7 +309,7 @@ impl Remote {
 }
 
 /// Errors never quote the value, which may hold a password.
-fn parse_host(host: &str) -> Result<Url> {
+pub(crate) fn parse_host(host: &str) -> Result<Url> {
     let url = Url::parse(host).context("not a URL")?;
     ensure!(
         url.username().is_empty()

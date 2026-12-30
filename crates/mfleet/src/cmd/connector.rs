@@ -4,7 +4,7 @@ mod search;
 
 use std::{
     future::Future,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, Read, Write},
     path::Path,
     process::{self, ExitCode, Stdio},
     time::{Duration, SystemTime},
@@ -31,8 +31,8 @@ use tokio::{
 use crate::{
     gateway::client::Remote,
     operations::{
-        self, Fault, FaultKind, Target, config_dir, connect, connector_failure, resolve_target,
-        run_async,
+        self, Fault, FaultKind, Target, access::AccessRequest, config_dir, connect,
+        connector_failure, resolve_target, run_async,
     },
 };
 
@@ -69,7 +69,9 @@ pub enum Command {
     Login { name: String },
     /// Delete a connector's stored OAuth tokens.
     Logout { name: String },
-    /// Create a time-limited access token in your terminal.
+    /// Create a time-limited access token.
+    ///
+    /// For a connector on this host, run this in your own terminal. For a gateway connector, the gateway's owner is asked to approve the request.
     Access {
         name: String,
         /// Grant lifetime, for example 30m, 2h, or 1d.
@@ -221,16 +223,15 @@ pub fn run(command: Command) -> CliResult<ExitCode> {
             tool_matches,
             tool_not_matches,
             read_only,
-        } => {
-            access::require_terminal(io::stdin().is_terminal(), io::stdout().is_terminal())?;
-            access::run(
-                &name,
-                &expires_in,
-                tool_matches.as_deref(),
-                tool_not_matches.as_deref(),
+        } => access::run(
+            &name,
+            &AccessRequest {
+                expires_in,
+                tool_matches,
+                tool_not_matches,
                 read_only,
-            )
-        }
+            },
+        ),
         Command::Call {
             name: Some(name),
             tool: Some(tool),
@@ -457,21 +458,28 @@ fn advise(fault: &Fault, name: &str, gateway: Option<&str>) -> String {
             shell_arg(there)
         ),
         // The client wrote the message for a connector the gateway lacks.
-        FaultKind::InsufficientScope | FaultKind::ConnectorNotFound => message.clone(),
+        FaultKind::InsufficientScope
+        | FaultKind::ConnectorNotFound
+        | FaultKind::AccessNotApproved => message.clone(),
         FaultKind::InsufficientOauthScope => format!(
             "{message}\n  Check{on}: auth.oauth.scopes in the connector file, then run: mfleet connector login {}",
             shell_arg(there)
         ),
         FaultKind::AccessTokenRequired | FaultKind::ToolNotAllowed => {
-            let reason = if fault.kind == FaultKind::ToolNotAllowed {
-                format!("The access token for {name} does not allow this tool.")
-            } else {
-                format!("{name} needs an access token from the user.")
+            let not_allowed = fault.kind == FaultKind::ToolNotAllowed;
+            let reason = match (not_allowed, gateway) {
+                (true, _) => format!("The access token for {name} does not allow this tool."),
+                (false, None) => format!("{name} needs an access token from the user."),
+                (false, Some(_)) => format!("{name} needs an access token."),
             };
-            format!(
-                "{reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with `mfleet connector access {}`{on}.",
-                shell_arg(there)
-            )
+            let command = format!("`mfleet connector access {}`", shell_arg(name));
+            if gateway.is_some() {
+                format!(
+                    "{reason} Run {command} to request one. The gateway's owner will be asked to approve it."
+                )
+            } else {
+                format!("{reason} {WAIT_FOR_ACCESS_TOKEN} The user creates one with {command}.")
+            }
         }
         _ => {
             let place = gateway.map_or("", |_| "on the gateway: ");

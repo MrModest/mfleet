@@ -63,20 +63,14 @@ pub fn mint(
     Ok((token, expires_at))
 }
 
-/// Checks a grant and removes expired grants under the same lock.
+/// Checks a grant without a lock: writers replace the file in one step, so a
+/// reader sees either the old or the new one. `mint` removes expired grants.
 pub fn authorize(dir: &Path, connector: &str, tool: &str, token: &str) -> Result<Authorization> {
-    let path = dir.join(FILE_NAME);
-    let _lock = lock(dir)?;
-    let mut grants = read(&path)?;
-    let count = grants.len();
-    prune(&mut grants, Utc::now());
-    if grants.len() != count {
-        write(dir, &path, &grants)?;
-    }
-
+    let grants = read(&dir.join(FILE_NAME))?;
+    let now = Utc::now();
     let Some(grant) = grants
         .get(&digest(token))
-        .filter(|grant| grant.connector == connector)
+        .filter(|grant| grant.connector == connector && grant.expires_at > now)
     else {
         return Ok(Authorization::InvalidToken);
     };
@@ -206,16 +200,22 @@ mod tests {
     }
 
     #[test]
-    fn mint_and_authorize_both_prune_expired_grants() {
+    fn expired_grants_are_refused_and_only_mint_removes_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let expired = Utc::now() - TimeDelta::seconds(1);
+        let expired = past_grant(Utc::now() - TimeDelta::seconds(1));
         write(
             dir.path(),
             &path,
-            &BTreeMap::from([("expired".to_owned(), past_grant(expired))]),
+            &BTreeMap::from([(digest("mfa_old"), expired)]),
         )
         .unwrap();
+        assert_eq!(
+            authorize(dir.path(), "mail", "read", "mfa_old").unwrap(),
+            Authorization::InvalidToken
+        );
+        assert_eq!(read(&path).unwrap().len(), 1);
+
         let (token, _) = mint(
             dir.path(),
             "mail".into(),
@@ -223,27 +223,46 @@ mod tests {
             TimeDelta::hours(1),
         )
         .unwrap();
-        let mut grants = read(&path).unwrap();
+        let grants = read(&path).unwrap();
         assert_eq!(grants.len(), 1);
-        grants.insert("another-expired".to_owned(), past_grant(expired));
-        write(dir.path(), &path, &grants).unwrap();
+        assert!(grants.contains_key(&digest(&token)));
+    }
 
+    #[test]
+    fn checks_do_not_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let hour = TimeDelta::hours(1);
+        let (token, _) = mint(&path, "mail".into(), vec!["read".into()], hour).unwrap();
+        let _lock = lock(&path).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || sender.send(authorize(&path, "mail", "read", &token).unwrap()));
         assert_eq!(
-            authorize(dir.path(), "mail", "read", &token).unwrap(),
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the check waited for the lock"),
             Authorization::Granted
         );
-        let pruned = read(&path).unwrap();
-        assert_eq!(pruned.len(), 1);
-        assert!(pruned.contains_key(&digest(&token)));
+    }
 
-        // Reading a current grant shouldn't rewrite the file.
-        let original = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-        File::open(&path).unwrap().set_modified(original).unwrap();
-        assert_eq!(
-            authorize(dir.path(), "mail", "read", &token).unwrap(),
-            Authorization::Granted
-        );
-        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), original);
+    #[test]
+    fn checks_during_mints_always_find_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let new = || mint(dir, "mail".into(), vec!["read".into()], TimeDelta::hours(1)).unwrap();
+        let (token, _) = new();
+        thread::scope(|scope| {
+            let mints: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| (0..20).for_each(|_| drop(new()))))
+                .collect();
+            while !mints.iter().all(|mint| mint.is_finished()) {
+                assert_eq!(
+                    authorize(dir, "mail", "read", &token).unwrap(),
+                    Authorization::Granted
+                );
+            }
+        });
+        assert_eq!(read(&dir.join(FILE_NAME)).unwrap().len(), 41);
     }
 
     #[test]

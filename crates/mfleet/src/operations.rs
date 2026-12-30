@@ -2,6 +2,8 @@
 //! failure and print nothing: the CLI formats the outcome, and the gateway
 //! sends it to a client.
 
+pub(crate) mod access;
+
 use std::{
     fmt,
     future::Future,
@@ -14,13 +16,14 @@ use tokio::time::Instant;
 
 use mfleet_connectors::{
     Connector, ConnectorMetadata, Endpoint,
-    access::{self, Authorization},
+    access::Authorization,
     cache::ToolCache,
     mcp::{
         CallToolResult, InsufficientScope, JsonObject, McpClient, ServerUnavailable, Shutdown,
         StdioConfigError, Tool,
     },
     oauth::{self, LoginRequired, LoginState, TokenStore},
+    template::Template,
 };
 use mfleet_secrets::{MissingSecret, Secrets};
 
@@ -126,6 +129,29 @@ impl fmt::Display for SecretsFix {
 
 impl std::error::Error for SecretsFix {}
 
+/// Reads the secret that a setting in `config.yml` refers to. The setting may
+/// hold the credential itself by mistake, so no error quotes it.
+pub(crate) fn secret_setting(
+    config_dir: &Path,
+    secrets: &Secrets,
+    setting: &str,
+    value: &str,
+) -> CliResult<String> {
+    let key = Template::parse(value)
+        .ok()
+        .and_then(|value| value.as_secret().map(str::to_owned))
+        .with_context(|| {
+            format!(
+                "{setting} in {} must be exactly one ${{secret:...}} reference, not a literal value",
+                config_dir.join(mfleet_config::FILE_NAME).display()
+            )
+        })
+        .code(Failure::Config)?;
+    secrets
+        .get(&key)
+        .map_err(|error| secret_failure(secrets, error))
+}
+
 /// A path as one shell word, quoted only when it needs to be.
 fn shell_path(path: &Path) -> String {
     let text = path.display().to_string();
@@ -164,7 +190,7 @@ pub(crate) fn authorize(name: &str, tool: &str, token: Option<&str>) -> CliResul
     let authorization = match token {
         Some(token) => {
             let dir = state_dir().code(Failure::Config)?;
-            access::authorize(&dir, name, tool, token).code(Failure::Config)?
+            mfleet_connectors::access::authorize(&dir, name, tool, token).code(Failure::Config)?
         }
         None => Authorization::InvalidToken,
     };
@@ -353,6 +379,8 @@ pub(crate) enum FaultKind {
     InsufficientOauthScope,
     AccessTokenRequired,
     ToolNotAllowed,
+    /// The owner denied an access request, or did not answer in time.
+    AccessNotApproved,
     /// Also any kind a newer gateway knows and this client does not.
     #[serde(other)]
     Connection,
@@ -413,7 +441,8 @@ impl Fault {
             | FaultKind::InsufficientScope
             | FaultKind::InsufficientOauthScope
             | FaultKind::AccessTokenRequired
-            | FaultKind::ToolNotAllowed => Failure::Authorization,
+            | FaultKind::ToolNotAllowed
+            | FaultKind::AccessNotApproved => Failure::Authorization,
             FaultKind::Connection => Failure::Connection,
         }
     }

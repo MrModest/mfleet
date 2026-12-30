@@ -26,13 +26,13 @@ use axum::{
     routing::{get, post},
 };
 use ipnet::IpNet;
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::{net::TcpListener, task::spawn_blocking, time::timeout};
 
 use mfleet_connectors::{Connector, ConnectorMetadata, Endpoint, Transport, mcp::Shutdown};
 use mfleet_secrets::Secrets;
 
-use super::{CallRequest, MAX_REQUEST_BYTES, clients};
+use super::{CallRequest, MAX_REQUEST_BYTES, access, clients};
 use crate::{
     cmd::{
         CliResult, Failure, ResultExt,
@@ -45,18 +45,19 @@ use crate::{
 /// once the server is told to stop.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-struct Server {
-    config_dir: PathBuf,
+pub(super) struct Server {
+    pub(super) config_dir: PathBuf,
     trusted_proxies: Vec<IpNet>,
-    shutdown: Shutdown,
+    pub(super) shutdown: Shutdown,
+    pub(super) access: access::Requests,
 }
 
-type Shared = Arc<Server>;
+pub(super) type Shared = Arc<Server>;
 
 /// An authenticated request, for the log.
 #[derive(Clone)]
-struct Caller {
-    client: String,
+pub(super) struct Caller {
+    pub(super) client: String,
     started: Instant,
 }
 
@@ -65,6 +66,7 @@ pub(crate) fn serve(listen: SocketAddr, trusted_proxies: Vec<IpNet>) -> CliResul
         config_dir: operations::config_dir()?,
         trusted_proxies,
         shutdown: Shutdown::default(),
+        access: access::Requests::new(),
     });
     if let Err(error) = clients::check_file(&server.config_dir) {
         write_log(&format!("every request will be rejected: {error:#}"));
@@ -94,7 +96,7 @@ async fn run(listen: SocketAddr, server: Shared) -> CliResult<()> {
 
     let shutdown = server.shutdown.clone();
     let stop = shutdown.interrupt.clone();
-    let app = routes(server).into_make_service_with_connect_info::<SocketAddr>();
+    let app = routes(Arc::clone(&server)).into_make_service_with_connect_info::<SocketAddr>();
     // ponytail: no limit on how slowly a client may send its headers; the
     // reverse proxy in front is expected to enforce one.
     let serving = axum::serve(listener, app).with_graceful_shutdown(stop.cancelled_owned());
@@ -108,7 +110,8 @@ async fn run(listen: SocketAddr, server: Shared) -> CliResult<()> {
     shutdown.interrupt.cancel();
     let logged = spawn_blocking(|| write_log("shutting down"));
     tokio::select! {
-        _ = timeout(SHUTDOWN_GRACE, &mut serving) => {}
+        // Open prompts are marked as over, so that the owner does not answer them.
+        _ = timeout(SHUTDOWN_GRACE, async { tokio::join!(&mut serving, server.access.closed()) }) => {}
         // A second signal kills stdio servers instead of waiting for them.
         _ = signal() => shutdown.force.cancel(),
     }
@@ -123,6 +126,11 @@ fn routes(server: Shared) -> Router {
         .route("/{name}/metadata", get(connector_metadata))
         .route("/{name}/tools", get(connector_tools))
         .route("/{name}/call", post(connector_call))
+        .route(
+            "/{name}/access",
+            post(access::start).layer(DefaultBodyLimit::max(access::MAX_REQUEST_BYTES)),
+        )
+        .route("/{name}/access/{id}", post(access::wait))
         .method_not_allowed_fallback(wrong_method);
     Router::new()
         .nest("/v1/connectors", connectors)
@@ -180,7 +188,7 @@ async fn wrong_method(Extension(caller): Extension<Caller>) -> StatusCode {
 
 impl Caller {
     /// `connector` comes from the request, so it is quoted.
-    fn log(&self, operation: &str, connector: &str, outcome: &str) {
+    pub(super) fn log(&self, operation: &str, connector: &str, outcome: &str) {
         write_log(&format!(
             "client={:?} operation={operation} connector={connector:?} outcome={outcome} duration_ms={}",
             self.client,
@@ -192,12 +200,12 @@ impl Caller {
 /// One line on stderr, which may block, so call it off the server's thread.
 /// Unlike `eprintln!`, it does not panic, which would stop the release build,
 /// when stderr is closed.
-fn write_log(line: &str) {
+pub(super) fn write_log(line: &str) {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let _ = writeln!(io::stderr().lock(), "{now} {line}");
 }
 
-type Name = Result<UrlPath<String>, PathRejection>;
+pub(super) type Name = Result<UrlPath<String>, PathRejection>;
 
 async fn connector_details(
     State(server): State<Shared>,
@@ -243,12 +251,7 @@ async fn connector_call(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     respond(server, caller, "call", name, move |server, name| {
-        // A parse error can quote the body, so it is not passed on.
-        let request: CallRequest = body
-            .ok()
-            .filter(|_| is_json(&headers))
-            .and_then(|body| serde_json::from_slice(&body).ok())
-            .ok_or_else(|| Fault::new(FaultKind::Usage, "invalid request body"))?;
+        let request: CallRequest = parse_body(&headers, body)?;
         let connector = load(server, name)?;
         // Before the secrets file is decrypted or the server is contacted.
         if connector.require_access_token {
@@ -266,6 +269,17 @@ async fn connector_call(
     .await
 }
 
+/// A parse error can quote the body, so it is not passed on.
+pub(super) fn parse_body<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, Fault> {
+    body.ok()
+        .filter(|_| is_json(headers))
+        .and_then(|body| serde_json::from_slice(&body).ok())
+        .ok_or_else(|| Fault::new(FaultKind::Usage, "invalid request body"))
+}
+
 /// Whether the content type is JSON, as axum's own extractor defines it.
 fn is_json(headers: &HeaderMap) -> bool {
     let Some(value) = headers
@@ -280,14 +294,14 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
 }
 
-const NO_METADATA: ConnectorMetadata = ConnectorMetadata {
+pub(super) const NO_METADATA: ConnectorMetadata = ConnectorMetadata {
     source: None,
     prerequisites: None,
 };
 
 /// Runs `work` on its own blocking-pool thread, as a CLI process would run
 /// it: it may wait for sops or a file lock without holding up other requests.
-async fn respond<T: Serialize>(
+pub(super) async fn respond<T: Serialize>(
     server: Shared,
     caller: Caller,
     operation: &'static str,
@@ -329,12 +343,13 @@ fn fault_name(kind: FaultKind) -> &'static str {
         FaultKind::InsufficientOauthScope => "insufficient_oauth_scope",
         FaultKind::AccessTokenRequired => "access_token_required",
         FaultKind::ToolNotAllowed => "tool_not_allowed",
+        FaultKind::AccessNotApproved => "access_not_approved",
         FaultKind::Connection => "connection",
     }
 }
 
 /// Reads one of the gateway's own connector files.
-fn load(server: &Server, name: &str) -> Result<Connector, Fault> {
+pub(super) fn load(server: &Server, name: &str) -> Result<Connector, Fault> {
     match mfleet_connectors::load(&server.config_dir, name) {
         Ok(Some(connector)) if matches!(connector.transport, Transport::Gateway(_)) => {
             Err(Fault::new(
@@ -364,7 +379,7 @@ fn open(server: &Server, name: &str, connector: Connector) -> Result<Target, Fau
         .map_err(|(failure, error)| Fault::classify(failure, &error, &NO_METADATA))
 }
 
-fn run_operation<T>(
+pub(super) fn run_operation<T>(
     server: &Server,
     mut target: Target,
     operation: impl AsyncFnOnce(&mut Target, Shutdown) -> CliResult<T>,

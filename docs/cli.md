@@ -31,7 +31,7 @@ mfleet
 │   │   ├── -                             payload from stdin
 │   │   ├── --access-token <token>        grant for a connector that requires one
 │   │   └── --json                        raw MCP result
-│   ├── access <name>                     create an access token in your terminal
+│   ├── access <name>                     create an access token, or ask a gateway's owner for one
 │   │   ├── --expires-in <duration>       grant lifetime (default 24h)
 │   │   ├── --tool-matches <regexp>       filter by tool name
 │   │   ├── --tool-not-matches <regexp>   exclude by tool name
@@ -242,6 +242,8 @@ Access tokens, refresh tokens, and a client secret are redacted from output like
 
 Set `require_access_token: true` in any connector file (HTTP, stdio or built-in) to make an agent ask you for a grant before it calls a tool. This is a guardrail for well-meaning agents. It provides no security boundary against a process that can create a terminal or edit your files.
 
+This section is about connectors on this host. For a gateway connector, the gateway's owner [approves the request](#approve-access-requests) and no terminal is needed.
+
 Run `mfleet connector access <name>` in your own terminal. Both stdin and stdout must be terminals. If either stream is redirected, the command exits 2 and directs the agent to ask the user and wait for the token. The command exits 3 if the connector has access tokens disabled. A grant defaults to 24 hours. Use `--expires-in` with a positive whole number of minutes, hours, or days, for example `30m`, `2h`, or `1d`.
 
 ```sh
@@ -260,7 +262,7 @@ mfleet connector call gmail search_messages --access-token "$token" '{"query":"i
 
 If a protected call has no usable token for that connector and tool, mfleet exits 5 before contacting the server. The error names the connector, tells the agent to ask the user and wait for the token, and gives the user the command to run. If the connector has access tokens disabled, mfleet ignores the flag for authorization. Supplied token values are redacted from output and server logs. `connector show` reports when tool calls require a token. Listing connectors, searching tools, reading metadata, and requesting tool help work without one.
 
-The grant file is `<state dir>/access-tokens.yml`, alongside [the OAuth token file](#token-file). It holds a SHA-256 digest of each token, the connector name, the allowed tool names, and the creation and expiry times. It holds no plaintext tokens and needs no sops setup. mfleet removes expired entries when it checks or writes the file. It takes an exclusive lock on `access-tokens.yml.lock` and writes updates to a temporary file with mode 0600 before renaming it into place.
+The grant file is `<state dir>/access-tokens.yml`, alongside [the OAuth token file](#token-file). It holds a SHA-256 digest of each token, the connector name, the allowed tool names, and the creation and expiry times. It holds no plaintext tokens and needs no sops setup. A tool call reads the file without a lock and ignores expired entries. `connector access` removes them when it adds a grant: it takes an exclusive lock on `access-tokens.yml.lock` and writes the update to a temporary file with mode 0600 before renaming it into place.
 
 ## Gateway
 
@@ -298,7 +300,8 @@ connector: gmail
 | `show` | Asks the gateway for the connector's details and login state each time. The tool list may come from the cache, and then the heading gives its age. |
 | `show --metadata` | Reads the metadata from the gateway. |
 | `search` | Searches the connector next to the local ones. A gateway that fails is a problem in the output like any other. |
-| `access`, `login`, `logout` | Config error. The message gives the command to run on the gateway host. |
+| `access` | Asks the gateway's owner to [approve the request](#approve-access-requests), with the same flags and output as for a local connector. It needs no terminal, so an agent may run it. |
+| `login`, `logout` | Config error. The message gives the command to run on the gateway host. |
 
 The client caches a gateway connector's tools for a day, input schemas included. `--refresh` on `show`, `call --help` and `search` fetches them again. For local connectors, `show` and `call --help` always fetch the tools, so there `--refresh` changes nothing. While search uses a cached list that is less than a day old, it does not notice that a login on the gateway has expired.
 
@@ -360,7 +363,52 @@ clients:
 
 The gateway reads `clients.yml` on every request, so removing an entry revokes its token at once. If the file is missing or any entry is invalid, the gateway rejects every request and logs the reason. A client that is rejected gets the same HTTP 401 whether its token is unknown, its entry has expired or its address is not allowed. The log says which.
 
-Any client in the file can use any connector on the gateway. To limit calls to a connector, set [`require_access_token`](#connector-access-tokens) in its file on the gateway host. The gateway checks the token before it contacts the connector's server.
+Any client in the file can use any connector on the gateway, and any client can ask for an access token. To limit calls to a connector, set [`require_access_token`](#connector-access-tokens) in its file on the gateway host. The gateway checks the token before it contacts the connector's server.
+
+### Approve access requests
+
+When a client runs `mfleet connector access <name>`, the gateway sends its owner a Telegram message with Accept and Deny buttons. The message shows the client's name, the connector, how long the grant is valid, and the tools it covers. Accept creates the access token, and the client prints it.
+
+Set this up on the gateway host:
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and use it only for this gateway. mfleet receives the taps by polling, and Telegram lets only one program poll a bot. A bot that has a webhook cannot be polled either.
+2. Open a chat with the bot and press Start once. A bot cannot write to you before that.
+3. Find your numeric user ID. An unofficial bot such as [@userinfobot](https://t.me/userinfobot) shows it. It is a number, not your `@` name.
+4. Put the bot's token in the [secrets file](#secrets-file), and add this section to `<config dir>/config.yml`:
+
+```yaml
+approval:
+  telegram:
+    bot_token: ${secret:telegram.bot_token}
+    user_id: 123456789
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `bot_token` | yes | Exactly one `${secret:...}` reference to the bot's token. A literal token is a config error, and the message does not repeat it. |
+| `user_id` | yes | The Telegram user who receives the messages. Only this user's taps count. The gateway ignores anyone else's and logs their user ID. |
+| `api_url` | no | A self-hosted Bot API server. It must use HTTPS, or HTTP to `localhost` or a loopback address. Defaults to `https://api.telegram.org`. |
+
+The gateway reads this section for each access request, so an edit needs no restart. The first request after an edit ends the requests that were sent with the old settings.
+
+**Warning:** a Telegram connector that acts as your own account can read these messages and may be able to press Accept. Do not give agents such a connector if you rely on approval.
+
+The rules for a request:
+
+- The gateway always fetches a fresh tool list and applies the filters itself. The grant covers exactly the tools that were in the request when you were asked. Telegram limits the length of a message, so a long list is cut. The message always gives the full number of tools and says how many are not shown.
+- No answer within 5 minutes counts as denied. Without an `approval` section, or if Telegram cannot be reached, the request is refused. The gateway never approves one on its own.
+- If the client stops waiting, the gateway withdraws the message after about 30 seconds. Stopping the gateway ends all open requests.
+- The message changes to show the outcome. A tap on the buttons of an old message only says that the request is over.
+- A client can have one open request for each connector, and the gateway asks about at most 8 at a time. Further requests are refused.
+- The token is created when the client collects it and is handed out once. If the answer that carries it is lost, run the command again.
+
+The client prints that it is waiting, and for how long, on stderr. A denied or unanswered request exits 5.
+
+The gateway also logs how each request ended: `approved`, `denied`, `timed_out`, `failed`, `withdrawn` or `shutdown`.
+
+```
+2026-12-29T10:02:00.000Z client="laptop" operation=approval connector="gmail" outcome=approved duration_ms=9120
+```
 
 ### Behind a reverse proxy
 
@@ -394,7 +442,7 @@ Search exits 0 if at least one tool list was searched, even if it was empty, no 
 
 **Never silently hide a broken connector.** Connector output makes every failure visible in the result itself, with the connector, the reason, and the fix command when one exists. If a connector was skipped or its cached data was used, say so explicitly. This lets the agent judge whether the task needs that connector and, if it does, ask the user to fix it instead of working around it. The output informs; it does not tell the agent to stop. Text output puts one neutral line under the problems heading, and each fix is a plain `Run:` or `Check:` line. In `--json`, `fix` holds the command text alone.
 
-Access-token denials are an exception to the neutral wording rule. When a call lacks a usable access token or `connector access` refuses to run outside a terminal, the error tells the agent never to run `mfleet connector access` itself. The agent should raise the issue with the user and wait for the token.
+Access-token denials are an exception to the neutral wording rule. When a call lacks a usable access token or `connector access` refuses to run outside a terminal, the error tells the agent never to run `mfleet connector access` itself. The agent should raise the issue with the user and wait for the token. For a gateway connector the error tells the agent to run `mfleet connector access <name>` instead, because the gateway's owner is asked to approve it.
 
 Commands print human-readable output by default. `--json` prints machine-readable output where a command supports it.
 
@@ -403,11 +451,11 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | The tool or operation reported an error, such as an MCP result with `isError: true` or `connector access` finding no tools that match the filters |
-| 2 | Usage error: bad arguments, an invalid payload, a payload over 16 MiB for a gateway connector, or `connector access` without terminal stdin and stdout |
-| 3 | Config error: a gateway that rejects this client, an invalid `config.yml`, a connector the gateway does not have, `access`, `login` or `logout` for a gateway connector, unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
-| 4 | Connector or gateway unreachable, a `call` whose connection to the gateway was lost or timed out (the tool may have run), an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
-| 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An HTTP 403 with an `insufficient_scope` challenge means the login lacks a scope the tool needs; the message lists the scopes the server accepts and, for an OAuth connector, says to check `auth.oauth.scopes` and log in again. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
+| 1 | The tool or operation reported an error, such as an MCP result with `isError: true`, `connector access` finding no tools that match the filters, or a gateway that already has an open access request from this client for the connector |
+| 2 | Usage error: bad arguments, an invalid payload, a payload over 16 MiB for a gateway connector, or `connector access` for a local connector without terminal stdin and stdout |
+| 3 | Config error: a gateway that rejects this client, an invalid `config.yml`, a connector the gateway does not have, `login` or `logout` for a gateway connector, `access` on a gateway without a valid `approval` section, unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
+| 4 | Connector or gateway unreachable, a `call` whose connection to the gateway was lost or timed out (the tool may have run), an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), an access request that the gateway could not send to its owner, or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
+| 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. The gateway's owner denied an access request or did not answer it. An HTTP 403 with an `insufficient_scope` challenge means the login lacks a scope the tool needs; the message lists the scopes the server accepts and, for an OAuth connector, says to check `auth.oauth.scopes` and log in again. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
 
 Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits. `mfleet service gateway start` exits 0 after any of these signals, because that is how a service is stopped.
 

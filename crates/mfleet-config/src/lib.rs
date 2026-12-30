@@ -16,6 +16,7 @@ pub const FILE_NAME: &str = "config.yml";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub gateway: Option<Gateway>,
+    pub approval: Option<Approval>,
 }
 
 /// The mfleet gateway this host uses, as written. The caller checks both
@@ -25,6 +26,25 @@ pub struct Config {
 pub struct Gateway {
     pub host: String,
     pub token: String,
+}
+
+/// Who approves requests that need the owner's consent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub telegram: Telegram,
+}
+
+/// A Telegram bot and the one user who may answer it, as written. The caller
+/// checks the strings. `bot_token` may hold a credential by mistake, so there
+/// is no `Debug`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telegram {
+    pub bot_token: String,
+    pub user_id: u64,
+    /// A Bot API server other than Telegram's own.
+    pub api_url: Option<String>,
 }
 
 /// Reads `config.yml`; a missing file is an empty one.
@@ -40,7 +60,7 @@ pub fn load(config_dir: &Path) -> Result<Config> {
         // in the wrong place, so only its position is reported.
         let line = error.location().map_or(0, |location| location.line());
         anyhow!(
-            "invalid {} (line {line}): it takes only a `gateway` section with `host` and `token`",
+            "invalid {} (line {line}): it takes only a `gateway` section with `host` and `token`, and an `approval` section with `telegram`, which has `bot_token`, `user_id` and an optional `api_url`",
             path.display()
         )
     })?;
@@ -119,6 +139,15 @@ mod tests {
             .unwrap();
         assert_eq!(gateway.host, "https://a.example");
         assert_eq!(gateway.token, "${secret:a.b}");
+
+        let telegram =
+            "approval:\n  telegram:\n    bot_token: ${secret:a.b}\n    user_id: 5000000001\n";
+        let config = load_text(telegram).unwrap();
+        assert!(config.gateway.is_none());
+        let telegram = config.approval.unwrap().telegram;
+        assert_eq!(telegram.bot_token, "${secret:a.b}");
+        assert_eq!(telegram.user_id, 5_000_000_001);
+        assert!(telegram.api_url.is_none());
     }
 
     #[test]
@@ -130,6 +159,10 @@ mod tests {
             "gateway:\n  host: a\n  token: b\n  hunter2: c\n",
             "gateway:\n  host: a\n  token: b\n  token: hunter2\n",
             "hunter2: 1\n",
+            "approval: hunter2\n",
+            "approval:\n  telegram:\n    bot_token: hunter2\n",
+            "approval:\n  telegram:\n    bot_token: hunter2\n    user_id: -1\n",
+            "approval:\n  telegram:\n    bot_token: hunter2\n    user_id: 1\n    chat: 2\n",
             "gateway: {host: hunter2\n",
         ] {
             let error = format!("{:#}", load_text(yaml).err().expect(yaml));
