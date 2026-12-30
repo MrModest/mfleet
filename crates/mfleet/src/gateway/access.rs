@@ -438,6 +438,30 @@ fn duration_text(lifetime: TimeDelta) -> String {
 mod tests {
     use super::*;
 
+    /// Without this the owner would have 30 seconds to answer.
+    #[tokio::test]
+    async fn a_client_that_asks_again_does_not_count_as_gone() {
+        let requests = Requests::new();
+        let denied = Err((FaultKind::AccessNotApproved, "denied".to_owned()));
+        let long_ago = Instant::now() - ABANDONED_AFTER;
+        let waiting = Arc::new(Waiting {
+            client: "laptop".into(),
+            connector: "mail".into(),
+            tools: Vec::new(),
+            lifetime: TimeDelta::hours(1),
+            outcome: watch::Sender::new(Some(denied)),
+            last_seen: Mutex::new(long_ago),
+        });
+        let registered = Arc::clone(&waiting);
+        lock(&requests.registry)
+            .waiting
+            .insert("id".into(), registered);
+        assert!(requests.wait("sandbox", "mail", "id").await.is_err());
+        assert_eq!(*lock(&waiting.last_seen), long_ago);
+        assert!(requests.wait("laptop", "mail", "id").await.is_err());
+        assert!(*lock(&waiting.last_seen) > long_ago);
+    }
+
     #[test]
     fn prompts_name_everything_and_escape_control_characters() {
         let tools = ["read".to_owned(), "a\nTools: 0\u{202e}\u{1b}".to_owned()];
