@@ -77,6 +77,14 @@ impl Template {
         Some(value)
     }
 
+    /// Returns the key when the value is exactly one `${secret:...}` reference.
+    pub fn as_secret(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [Part::Secret(key)] => Some(key),
+            _ => None,
+        }
+    }
+
     /// Builds the value, calling `secret` for each `${secret:...}` key.
     pub fn render(&self, secret: &mut impl FnMut(&str) -> Result<String>) -> Result<String> {
         let mut value = String::new();
@@ -156,6 +164,21 @@ mod tests {
                 .as_literal()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn as_secret_needs_exactly_one_reference() {
+        let key = |raw| Template::parse(raw).unwrap().as_secret().map(str::to_owned);
+        assert_eq!(key("${secret:a.b}").as_deref(), Some("a.b"));
+        for raw in [
+            "",
+            "x",
+            "x${secret:a}",
+            "${secret:a} ",
+            "${secret:a}${secret:a}",
+        ] {
+            assert_eq!(key(raw), None, "{raw}");
+        }
     }
 
     #[test]

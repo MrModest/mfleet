@@ -433,6 +433,12 @@ fn transport_cause(error: &DynamicTransportError) -> String {
     else {
         return error.error.to_string();
     };
+    request_cause(request)
+}
+
+/// A failed HTTP request without its URL, such as
+/// `error sending request (connection refused)`.
+pub fn request_cause(request: &reqwest::Error) -> String {
     // reqwest quotes the URL, which the caller already names.
     let text = request.to_string();
     let summary = text.split(" for url").next().unwrap_or(&text);
@@ -550,13 +556,13 @@ fn rejected_status(error: &DynamicTransportError) -> Option<u16> {
 
 /// Replaces secret values in errors and server replies. A server can echo a
 /// token back, and reqwest quotes the full URL in its errors.
-pub(crate) struct Redactor {
+pub struct Redactor {
     /// Longest first, so a value that contains another is replaced whole.
     secrets: Vec<String>,
 }
 
 impl Redactor {
-    pub(crate) fn new(secrets: &[String]) -> Self {
+    pub fn new(secrets: &[String]) -> Self {
         let mut secrets: Vec<String> = secrets
             .iter()
             .filter(|secret| !secret.is_empty())
@@ -580,7 +586,7 @@ impl Redactor {
         }))
     }
 
-    pub(crate) fn redact(&self, text: String) -> String {
+    pub fn redact(&self, text: String) -> String {
         self.text(&text).unwrap_or(text)
     }
 
@@ -592,19 +598,19 @@ impl Redactor {
     }
 
     /// Redacts every string in a reply, through its JSON form.
-    fn scrub<T: Serialize + DeserializeOwned>(&self, reply: T) -> Result<T> {
+    pub fn scrub<T: Serialize + DeserializeOwned>(&self, reply: T) -> Result<T> {
         if self.secrets.is_empty() {
             return Ok(reply);
         }
         let mut json = serde_json::to_value(&reply).context("could not check the reply")?;
-        if !self.value(&mut json) {
+        if !self.redact_json(&mut json) {
             return Ok(reply);
         }
         serde_json::from_value(json).context("could not redact the reply")
     }
 
     /// Redacts strings and object keys in place; returns whether anything changed.
-    fn value(&self, value: &mut Value) -> bool {
+    pub fn redact_json(&self, value: &mut Value) -> bool {
         match value {
             Value::String(text) => match self.text(text) {
                 Some(redacted) => {
@@ -615,13 +621,13 @@ impl Redactor {
             },
             Value::Array(items) => items
                 .iter_mut()
-                .fold(false, |changed, item| self.value(item) | changed),
+                .fold(false, |changed, item| self.redact_json(item) | changed),
             Value::Object(map) => {
                 let mut changed = false;
                 *map = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut item)| {
-                        changed |= self.value(&mut item);
+                        changed |= self.redact_json(&mut item);
                         match self.text(&key) {
                             Some(key) => {
                                 changed = true;

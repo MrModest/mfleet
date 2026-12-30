@@ -5,10 +5,12 @@
 //! `atok-<n>` and `rtok-<n>`; every refresh rotates both. Tests log in through
 //! the pasted-redirect path, so no browser is involved.
 
+#[allow(dead_code)] // The gateway tests use the rest.
+mod support;
+
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
-    path::Path,
+    fs,
     process::{Output, Stdio},
     sync::{Arc, Mutex},
 };
@@ -35,6 +37,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use support::write_secrets;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -107,7 +110,7 @@ struct AuthState {
     advertise_s256: bool,
     /// The `resource` the protected resource metadata names, if not the MCP URL.
     resource: Option<String>,
-    reject_tool_call_scope: bool,
+    reject_tool_scope: bool,
 }
 
 type Shared = Arc<Mutex<AuthState>>;
@@ -143,7 +146,7 @@ async fn serve(connector_auth: &str) -> Fixture {
         codes_seen: Vec::new(),
         advertise_s256: true,
         resource: None,
-        reject_tool_call_scope: false,
+        reject_tool_scope: false,
     }));
 
     let service = StreamableHttpService::new(
@@ -182,7 +185,7 @@ async fn serve(connector_auth: &str) -> Fixture {
 }
 
 async fn require_token(State(auth): State<Shared>, request: Request, next: Next) -> Response {
-    let (accepted, base, reject_tool_call_scope) = {
+    let (accepted, base, reject_tool_scope) = {
         let auth = auth.lock().unwrap();
         let token = request
             .headers()
@@ -191,14 +194,14 @@ async fn require_token(State(auth): State<Shared>, request: Request, next: Next)
         (
             token.is_some_and(|token| auth.access.contains(token)),
             auth.base.clone(),
-            auth.reject_tool_call_scope,
+            auth.reject_tool_scope,
         )
     };
     match accepted {
-        true if reject_tool_call_scope => {
+        true if reject_tool_scope => {
             let (parts, body) = request.into_parts();
             let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-            if String::from_utf8_lossy(&body).contains("\"tools/call\"") {
+            if String::from_utf8_lossy(&body).contains("\"tools/") {
                 return (
                     StatusCode::FORBIDDEN,
                     [(
@@ -331,61 +334,17 @@ async fn token(
     .into_response()
 }
 
-/// Encrypts `yaml` into the config's secrets file with a throwaway age key.
-/// Returns false, so the caller can skip, when sops or age-keygen is missing.
-fn write_secrets(config: &Path, yaml: &str) -> bool {
-    let key = config.join("age.key");
-    let keygen = match std::process::Command::new("age-keygen")
-        .arg("-o")
-        .arg(&key)
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping: age-keygen is not on PATH");
-            return false;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    assert!(keygen.status.success(), "{keygen:?}");
-    let stderr = String::from_utf8(keygen.stderr).unwrap();
-    let public = stderr.split("Public key: ").nth(1).unwrap().trim();
-
-    let path = config.join("secrets.sops.yml");
-    fs::write(&path, yaml).unwrap();
-    let sops = match std::process::Command::new("sops")
-        .args(["--encrypt", "--in-place", "--age", public])
-        .arg(&path)
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping: sops is not on PATH");
-            return false;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    assert!(sops.status.success(), "{sops:?}");
-    true
-}
-
 fn command(fixture: &Fixture, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mfleet"));
+    let mut command = support::mfleet(
+        fixture.config.path(),
+        fixture.state.path(),
+        fixture.cache.path(),
+    );
     command
-        .env("MFLEET_CONFIG_DIR", fixture.config.path())
-        .env("MFLEET_STATE_DIR", fixture.state.path())
-        .env("MFLEET_CACHE_DIR", fixture.cache.path())
-        .env("NO_PROXY", "127.0.0.1")
-        .env("SOPS_AGE_KEY_FILE", fixture.config.path().join("age.key"))
-        .env_remove("SOPS_AGE_KEY")
         // `true` stands in for the browser.
         .env("BROWSER", "true")
         .arg("connector")
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
         // sops would find a .sops.yaml here; see tokens_stay_encrypted_*.
         .current_dir(fixture.state.path());
     command
@@ -510,7 +469,7 @@ async fn insufficient_scope_on_tool_call_exits_five() {
         return;
     }
     login(&fixture, 0).await;
-    fixture.with(|auth| auth.reject_tool_call_scope = true);
+    fixture.with(|auth| auth.reject_tool_scope = true);
 
     let output = run(&fixture, &["call", "test", "echo", PAYLOAD], 5).await;
     let stderr = text(&output.stderr);
@@ -1247,4 +1206,212 @@ async fn show_and_call_help_refresh_the_cache_that_search_reads() {
     let report = report(&output);
     assert_eq!(report["results"][0]["tool"], "echo");
     assert_eq!(report["problems"], json!([]));
+}
+
+/// Two connectors, two clients, four calls at once, and every token is due
+/// for a refresh. Each refresh rotates the refresh token, so a call that
+/// used a stale one would fail.
+#[tokio::test]
+async fn a_gateway_refreshes_two_logins_for_parallel_calls() {
+    let mut host = serve("auth: oauth\n").await;
+    let other = serve("auth: oauth\n").await;
+    if !write_secrets(host.config.path(), "unused: x\n") {
+        return;
+    }
+    fs::copy(
+        other.config.path().join("connectors/test.yml"),
+        host.config.path().join("connectors/other.yml"),
+    )
+    .unwrap();
+    for auth in [&host.auth, &other.auth] {
+        auth.lock().unwrap().expires_in = 0;
+    }
+    login(&host, 0).await;
+    let first = std::mem::replace(&mut host.auth, other.auth.clone());
+    login_as(&host, "other", 0).await;
+
+    support::write_clients(
+        host.config.path(),
+        &[
+            support::client_entry("a", "token-a"),
+            support::client_entry("b", "token-b"),
+        ],
+    );
+    let mut command = support::mfleet(host.config.path(), host.state.path(), host.cache.path());
+    command.current_dir(host.state.path());
+    let gateway = support::Gateway::start(command, &[]).await;
+    let clients = ["token-a", "token-b"].map(|token| {
+        let client = support::ClientHost::new(&gateway.address, token).unwrap();
+        client.gateway_connector("test", "test");
+        client.gateway_connector("other", "other");
+        client
+    });
+    let call = async |client: usize, name: &str| {
+        let output = clients[client]
+            .run(&["call", name, "echo", PAYLOAD], 0)
+            .await;
+        assert_eq!(text(&output.stdout), "hi\n");
+        assert_no_token(&output);
+    };
+    tokio::join!(
+        call(0, "test"),
+        call(0, "other"),
+        call(1, "test"),
+        call(1, "other")
+    );
+    for auth in [&first, &host.auth] {
+        let seen = auth.lock().unwrap().refresh_tokens_seen.clone();
+        assert!(seen.len() >= 2, "{seen:?}");
+    }
+
+    // The client sees the login state, and that a login belongs elsewhere.
+    let show = clients[0].run(&["show", "test"], 0).await;
+    assert!(text(&show.stdout).contains("Auth: oauth"), "{show:?}");
+    first.lock().unwrap().refresh_mode = RefreshMode::Reject;
+    let output = clients[0].run(&["call", "test", "echo", PAYLOAD], 5).await;
+    assert_no_token(&output);
+    assert!(
+        text(&output.stderr).ends_with("run on the gateway host: mfleet connector login test\n"),
+        "{output:?}"
+    );
+    let log = gateway.logged("outcome=login_required").await;
+    assert!(!log.contains("tok-"), "{log}");
+}
+
+/// Starts a gateway on the fixture's host, and a client of it.
+async fn gateway_for(fixture: &Fixture) -> (support::Gateway, support::ClientHost) {
+    support::write_clients(
+        fixture.config.path(),
+        &[support::client_entry("a", "token-a")],
+    );
+    let mut command = support::mfleet(
+        fixture.config.path(),
+        fixture.state.path(),
+        fixture.cache.path(),
+    );
+    command.current_dir(fixture.state.path());
+    let gateway = support::Gateway::start(command, &[]).await;
+    let client = support::ClientHost::new(&gateway.address, "token-a").unwrap();
+    (gateway, client)
+}
+
+#[tokio::test]
+async fn gateway_search_tells_a_missing_scope_from_a_missing_login() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    let url = fixture.with(|auth| format!("{}/mcp", auth.base));
+    fs::write(
+        fixture.config.path().join("connectors/narrow.yml"),
+        format!("type: mcp\nurl: {url}\nheaders:\n  Authorization: Bearer fixed\n"),
+    )
+    .unwrap();
+    login(&fixture, 0).await;
+    fixture.with(|auth| {
+        auth.access.insert("fixed".into());
+        auth.reject_tool_scope = true;
+    });
+    let (_gateway, client) = gateway_for(&fixture).await;
+    let scope = "on the gateway: could not list MCP tools: the login does not grant the access this tool needs (HTTP 403, insufficient_scope)";
+
+    // Without OAuth there is no login, so the fix is to look at the connector.
+    client.gateway_connector("static", "narrow");
+    let output = client.run(&["search", "echo", "--json"], 3).await;
+    let problem = &report(&output)["problems"][0];
+    assert_eq!(problem["kind"], "config");
+    assert_eq!(problem["fix"], "mfleet connector show static");
+    let reason = problem["reason"].as_str().unwrap();
+    assert!(reason.starts_with(scope), "{reason}");
+    assert!(reason.ends_with("any of these scopes: a b"), "{reason}");
+
+    // With OAuth, the advice is the same as from `show` and `call`.
+    client.gateway_connector("work", "test");
+    let output = client.run(&["search", "echo", "--json"], 5).await;
+    let report = report(&output);
+    let problem = &report["problems"][1];
+    assert_eq!(problem["connector"], "work");
+    assert_eq!(problem["kind"], "login_required");
+    assert_eq!(problem["fix"], "mfleet connector login test");
+    let reason = problem["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(scope)
+            && reason.contains("any of these scopes: a b")
+            && reason.contains("Check auth.oauth.scopes"),
+        "{reason}"
+    );
+    let output = client.run(&["search", "echo"], 5).await;
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("    Run on the gateway host: mfleet connector login test\n")
+            && printed.contains("    Check: mfleet connector show static\n"),
+        "{printed}"
+    );
+    for args in [&["show", "work"][..], &["call", "work", "echo", PAYLOAD]] {
+        let output = client.run(args, 5).await;
+        assert!(
+            text(&output.stderr).ends_with(
+                "Check on the gateway host: auth.oauth.scopes in the connector file, then run: mfleet connector login test\n"
+            ),
+            "{output:?}"
+        );
+    }
+
+    // A missing login still reads as one.
+    run(&fixture, &["logout", "test"], 0).await;
+    let output = client.run(&["search", "echo", "--json"], 5).await;
+    assert_eq!(
+        self::report(&output)["problems"][1]["reason"],
+        "on the gateway: login required: no valid authorization is stored"
+    );
+}
+
+#[tokio::test]
+async fn login_hints_quote_connector_names() {
+    let fixture = serve("auth: oauth\n").await;
+    if !write_secrets(fixture.config.path(), "unused: x\n") {
+        return;
+    }
+    let name = "team's tools";
+    let connectors = fixture.config.path().join("connectors");
+    fs::rename(
+        connectors.join("test.yml"),
+        connectors.join(format!("{name}.yml")),
+    )
+    .unwrap();
+    let (_gateway, client) = gateway_for(&fixture).await;
+    client.gateway_connector("team", name);
+    let hint = r"mfleet connector login -- 'team'\''s tools'";
+    let call = |name| ["call", name, "echo", PAYLOAD];
+
+    let output = run(&fixture, &["show", name], 5).await;
+    assert!(text(&output.stdout).contains(&format!("Login: login required (run: {hint})\n")));
+    let output = client.run(&["show", "team"], 5).await;
+    assert!(text(&output.stdout).contains(&format!(
+        "Login: login required (run on the gateway host: {hint})\n"
+    )));
+    let mut outputs = vec![
+        run(&fixture, &call(name), 5).await,
+        client.run(&call("team"), 5).await,
+    ];
+
+    let mut refused = start_login(&fixture, name).await;
+    let redirect = refused.redirect(&format!(
+        "error=access_denied&state={}",
+        refused.query["state"]
+    ));
+    refused.paste(&redirect).await;
+    outputs.push(refused.finish(5).await);
+
+    login_as(&fixture, name, 0).await;
+    fixture.with(|auth| auth.reject_tool_scope = true);
+    outputs.push(run(&fixture, &call(name), 5).await);
+    outputs.push(client.run(&call("team"), 5).await);
+    for output in outputs {
+        assert!(
+            text(&output.stderr).ends_with(&format!("run: {hint}\n"))
+                || text(&output.stderr).ends_with(&format!("run on the gateway host: {hint}\n")),
+            "{output:?}"
+        );
+    }
 }

@@ -16,6 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["now", "serde"
 clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 getrandom = "0.4"
 http = "1"
+ipnet = "2"
 mfleet-config = { path = "crates/mfleet-config" }
 mfleet-connectors = { path = "crates/mfleet-connectors" }
 mfleet-secrets = { path = "crates/mfleet-secrets" }

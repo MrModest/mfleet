@@ -1,4 +1,6 @@
 mod cmd;
+mod gateway;
+mod operations;
 
 use std::{
     env,
@@ -22,18 +24,29 @@ enum Command {
         #[command(subcommand)]
         command: cmd::connector::Command,
     },
+    /// Run mfleet as a service for other hosts.
+    Service {
+        #[command(subcommand)]
+        command: cmd::service::Command,
+    },
 }
 
 fn main() -> ExitCode {
-    let Command::Connector { command } = match Cli::try_parse() {
+    let command = match Cli::try_parse() {
         Ok(cli) => cli.command,
         Err(error) => return print_parse_error(error),
     };
-    let access_token = command
-        .access_token()
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned);
-    match cmd::connector::run(command) {
+    let access_token = match &command {
+        Command::Connector { command } => command.access_token(),
+        Command::Service { .. } => None,
+    }
+    .filter(|token| !token.is_empty())
+    .map(str::to_owned);
+    let result = match command {
+        Command::Connector { command } => cmd::connector::run(command),
+        Command::Service { command } => cmd::service::run(command),
+    };
+    match result {
         Ok(code) => code,
         Err((cmd::Failure::Operation, error))
             if error

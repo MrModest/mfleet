@@ -1,4 +1,51 @@
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+
+/// The settings file in the config directory.
+pub const FILE_NAME: &str = "config.yml";
+
+/// `config.yml`. Every section is optional, and so is the file.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub gateway: Option<Gateway>,
+}
+
+/// The mfleet gateway this host uses, as written. The caller checks both
+/// values. `token` may hold a credential by mistake, so there is no `Debug`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    pub host: String,
+    pub token: String,
+}
+
+/// Reads `config.yml`; a missing file is an empty one.
+pub fn load(config_dir: &Path) -> Result<Config> {
+    let path = config_dir.join(FILE_NAME);
+    let data = match fs::read_to_string(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let config: Option<Config> = serde_saphyr::from_str(&data).map_err(|error| {
+        // The parser's message can quote a value, which may be a credential
+        // in the wrong place, so only its position is reported.
+        let line = error.location().map_or(0, |location| location.line());
+        anyhow!(
+            "invalid {} (line {line}): it takes only a `gateway` section with `host` and `token`",
+            path.display()
+        )
+    })?;
+    Ok(config.unwrap_or_default())
+}
 
 /// Returns the user configuration directory, if a base directory is available.
 pub fn config_dir() -> Option<PathBuf> {
@@ -53,6 +100,43 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_text(yaml: &str) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE_NAME), yaml).unwrap();
+        load(dir.path())
+    }
+
+    #[test]
+    fn config_file_and_its_sections_are_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path()).unwrap().gateway.is_none());
+        assert!(load_text("").unwrap().gateway.is_none());
+        assert!(load_text("# nothing\n").unwrap().gateway.is_none());
+        let gateway = load_text("gateway:\n  host: https://a.example\n  token: ${secret:a.b}\n")
+            .unwrap()
+            .gateway
+            .unwrap();
+        assert_eq!(gateway.host, "https://a.example");
+        assert_eq!(gateway.token, "${secret:a.b}");
+    }
+
+    #[test]
+    fn invalid_config_names_the_line_and_never_a_value() {
+        for yaml in [
+            "gateway: hunter2\n",
+            "gateway:\n  token: hunter2\n",
+            "gateway:\n  host: a\n  token: [hunter2]\n",
+            "gateway:\n  host: a\n  token: b\n  hunter2: c\n",
+            "gateway:\n  host: a\n  token: b\n  token: hunter2\n",
+            "hunter2: 1\n",
+            "gateway: {host: hunter2\n",
+        ] {
+            let error = format!("{:#}", load_text(yaml).err().expect(yaml));
+            assert!(error.contains("config.yml (line "), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
 
     #[test]
     fn explicit_override_wins() {

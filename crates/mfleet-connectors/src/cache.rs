@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
@@ -36,12 +36,12 @@ struct Entry<T> {
     tools: T,
 }
 
-pub struct CachedTools {
+pub struct CachedTools<T = ToolSummary> {
     pub age: Duration,
-    pub tools: Vec<ToolSummary>,
+    pub tools: Vec<T>,
 }
 
-impl CachedTools {
+impl<T> CachedTools<T> {
     pub fn is_fresh(&self) -> bool {
         self.age < TTL
     }
@@ -65,10 +65,35 @@ impl ToolCache {
         })
     }
 
+    /// The cache for a connector that runs on a gateway. `host` is the
+    /// gateway's URL and `connector` the connector's name there.
+    pub fn for_gateway(cache_dir: &Path, name: &str, host: &str, connector: &str) -> Self {
+        let mut hash = Sha256::new();
+        for text in ["gateway", host, connector] {
+            hash.update((text.len() as u64).to_be_bytes());
+            hash.update(text);
+        }
+        Self {
+            file: cache_dir
+                .join("connector-tools-v1")
+                .join(format!("{name}.json")),
+            fingerprint: hash.finalize().into(),
+        }
+    }
+
     /// Missing, unreadable, invalid, and mismatched entries can all be refetched.
     pub fn read(&self, now: SystemTime) -> Option<CachedTools> {
+        self.read_entry(now)
+    }
+
+    /// Reads whole tools, which only `write_full` stores.
+    pub fn read_full(&self, now: SystemTime) -> Option<CachedTools<Tool>> {
+        self.read_entry(now)
+    }
+
+    fn read_entry<T: DeserializeOwned>(&self, now: SystemTime) -> Option<CachedTools<T>> {
         let file = File::open(&self.file).ok()?;
-        let entry: Entry<Vec<ToolSummary>> = serde_json::from_reader(BufReader::new(file)).ok()?;
+        let entry: Entry<Vec<T>> = serde_json::from_reader(BufReader::new(file)).ok()?;
         if entry.endpoint_fingerprint != self.fingerprint {
             return None;
         }
@@ -88,7 +113,13 @@ impl ToolCache {
             .context("could not write the connector tool cache")
     }
 
-    fn write_entry(&self, tools: &[ToolSummary], now: SystemTime) -> Result<()> {
+    /// Stores whole tools, schemas included. `read` can read them too.
+    pub fn write_full(&self, tools: &[Tool], now: SystemTime) -> Result<()> {
+        self.write_entry(tools, now)
+            .context("could not write the connector tool cache")
+    }
+
+    fn write_entry<T: Serialize>(&self, tools: &[T], now: SystemTime) -> Result<()> {
         let entry = Entry {
             endpoint_fingerprint: self.fingerprint,
             fetched_at: now.duration_since(UNIX_EPOCH)?.as_secs(),
@@ -220,6 +251,24 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         assert!(ToolCache::new(dir.path(), "a", &Endpoint::Builtin(endpoint)).is_none());
+    }
+
+    #[test]
+    fn gateway_entries_hold_whole_tools_for_one_gateway_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let cache = |host, connector| ToolCache::for_gateway(dir.path(), "a", host, connector);
+        let schema = crate::mcp::JsonObject::from_iter([("type".to_owned(), "object".into())]);
+        let tool = Tool::new("echo", "Echo.", schema);
+        cache("https://a.example/", "mail")
+            .write_full(std::slice::from_ref(&tool), now)
+            .unwrap();
+        let full = cache("https://a.example/", "mail").read_full(now).unwrap();
+        assert_eq!(full.tools, [tool]);
+        let summaries = cache("https://a.example/", "mail").read(now).unwrap();
+        assert_eq!(summaries.tools[0].name, "echo");
+        assert!(cache("https://b.example/", "mail").read(now).is_none());
+        assert!(cache("https://a.example/", "chat").read(now).is_none());
     }
 
     #[test]
