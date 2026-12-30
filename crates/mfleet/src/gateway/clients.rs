@@ -201,9 +201,14 @@ fn client_address(
 /// A new token, which starts with `mfg_` so that secret scanners and people
 /// recognise it.
 pub(crate) fn generate_token() -> Result<String> {
+    random_text().map(|text| format!("mfg_{text}"))
+}
+
+/// 32 random bytes, which nobody can guess.
+pub(super) fn random_text() -> Result<String> {
     let mut random = [0; 32];
     getrandom::fill(&mut random).context("could not generate a token")?;
-    Ok(format!("mfg_{}", URL_SAFE_NO_PAD.encode(random)))
+    Ok(URL_SAFE_NO_PAD.encode(random))
 }
 
 /// The lowercase hex SHA-256 of a token, as `clients.yml` stores it.

@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use mfleet_connectors::{
-    Connector, ConnectorMetadata, Endpoint,
+    Connector, ConnectorMetadata, Endpoint, HttpEndpoint,
     access::{self, Authorization},
     cache::ToolCache,
     mcp::{
         CallToolResult, InsufficientScope, JsonObject, McpClient, ServerUnavailable, Shutdown,
         StdioConfigError, Tool,
     },
-    oauth::{self, LoginRequired, LoginState, TokenStore},
+    oauth::{self, Login, LoginRequired, LoginState, TokenStore},
 };
 use mfleet_secrets::{MissingSecret, Secrets};
 
@@ -235,6 +235,41 @@ pub(crate) async fn call(
     client.finish(result).await.map_err(connector_failure)
 }
 
+fn oauth_target(target: &Target) -> CliResult<(&HttpEndpoint, &TokenStore)> {
+    if let Endpoint::Http(endpoint) = &target.endpoint
+        && let Some(tokens) = &target.tokens
+    {
+        return Ok((endpoint, tokens));
+    }
+    Err((
+        Failure::Config,
+        anyhow!(
+            "connector {:?} does not use OAuth{}",
+            target.name,
+            if let Endpoint::Http(_) = target.endpoint {
+                format!("; add `auth: oauth` to {}", target.path.display())
+            } else {
+                String::new()
+            },
+        ),
+    ))
+}
+
+/// Starts a login whose redirect goes to `port` on the browser's own host.
+pub(crate) async fn start_login(target: &Target, port: u16) -> CliResult<Login> {
+    let (endpoint, tokens) = oauth_target(target)?;
+    Login::start(endpoint, tokens, port)
+        .await
+        .with_context(|| format!("could not start the login to {}", endpoint.config.url))
+        .code(Failure::Connection)
+}
+
+/// Deletes the stored tokens; returns whether there were any. Blocks the
+/// thread while it waits for the token file's lock.
+pub(crate) fn logout(target: &Target) -> CliResult<bool> {
+    oauth_target(target)?.1.logout().code(Failure::Operation)
+}
+
 /// What the gateway tells a client about a connector. Values in a connector
 /// file may be literal credentials, so this holds only what cannot be one: no
 /// URL path or query, no header or environment values, no command line.
@@ -348,6 +383,8 @@ pub(crate) enum FaultKind {
     ConnectorNotFound,
     MissingSecret,
     LoginRequired,
+    /// A login that was refused, expired or did not get its tokens.
+    LoginFailed,
     InsufficientScope,
     /// The login of a connector with `auth: oauth` lacks a scope.
     InsufficientOauthScope,
@@ -410,6 +447,7 @@ impl Fault {
                 Failure::Config
             }
             FaultKind::LoginRequired
+            | FaultKind::LoginFailed
             | FaultKind::InsufficientScope
             | FaultKind::InsufficientOauthScope
             | FaultKind::AccessTokenRequired

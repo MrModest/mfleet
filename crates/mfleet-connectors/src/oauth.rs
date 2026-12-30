@@ -24,12 +24,12 @@ use mfleet_secrets::EncryptedFile;
 use rmcp::transport::auth::{
     AuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
     AuthorizationRequest, AuthorizationSession, CredentialRefreshGuard, CredentialStore,
-    OAuthClientConfig, StoredCredentials,
+    InMemoryStateStore, OAuthClientConfig, StateStore, StoredCredentials,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::time::{sleep, timeout};
-use url::{Host, Url};
+use url::{Host, Url, form_urlencoded};
 
 use crate::{HttpEndpoint, mcp::Redactor};
 
@@ -378,12 +378,32 @@ async fn access_token(endpoint: &HttpEndpoint, store: &TokenStore) -> Result<Str
     store.remember_tokens(&entry.0["credentials"]);
     let credentials = entry.credentials()?;
     match (state_of(&credentials, now()), credentials.token_response) {
+        (LoginState::LoggedIn, Some(tokens)) => return Ok(tokens.access_token),
+        (LoginState::Refreshable, _) => {}
+        _ => return Err(LoginRequired.into()),
+    }
+    // Taken here rather than by rmcp, which then skips it, so that the time
+    // limit does not count the wait for another connector's refresh.
+    let _guard = store
+        .acquire_refresh_guard()
+        .await
+        .context("could not refresh the OAuth access token")?;
+    // A login or another refresh may have replaced the entry during the wait.
+    // A login may also have registered a new client, whose refresh token does
+    // not work with the old client ID.
+    let Some(entry) = store.entry()? else {
+        return Err(LoginRequired.into());
+    };
+    store.remember_tokens(&entry.0["credentials"]);
+    let credentials = entry.credentials()?;
+    match (state_of(&credentials, now()), credentials.token_response) {
         (LoginState::LoggedIn, Some(tokens)) => Ok(tokens.access_token),
         (LoginState::Refreshable, _) => refresh(endpoint, store, entry).await,
         _ => Err(LoginRequired.into()),
     }
 }
 
+/// The caller holds the refresh guard.
 async fn refresh(endpoint: &HttpEndpoint, store: &TokenStore, entry: Entry) -> Result<String> {
     let metadata: AuthorizationMetadata = serde_json::from_value(entry.0["metadata"].clone())
         .context("stored OAuth metadata is invalid")?;
@@ -412,12 +432,6 @@ async fn refresh(endpoint: &HttpEndpoint, store: &TokenStore, entry: Entry) -> R
     {
         manager.set_refresh_scopes(scopes.iter().cloned());
     }
-    // Taken here rather than by rmcp, which then skips it, so that the time
-    // limit does not count the wait for another connector's refresh.
-    let _guard = store
-        .acquire_refresh_guard()
-        .await
-        .context("could not refresh the OAuth access token")?;
     match timeout(REFRESH_TIMEOUT, manager.refresh_token()).await {
         Ok(Ok(_)) => {}
         Ok(Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_))) => {
@@ -473,10 +487,41 @@ fn check_metadata(metadata: &AuthorizationMetadata) -> Result<()> {
 /// candidate redirect, and [`Login::finish`] exchanges its code for tokens.
 pub struct Login {
     session: AuthorizationSession,
-    redactor: Redactor,
-    redirect_uri: Url,
+    /// What errors must not show: the connector's secrets and the PKCE verifier.
+    secrets: Vec<String>,
+    expected: ExpectedRedirect,
+}
+
+/// What a redirect must match to belong to a login. It holds no credential,
+/// so a gateway's client can check redirects before it sends one.
+pub struct ExpectedRedirect {
+    uri: Url,
     state: String,
     issuer: Option<String>,
+}
+
+impl ExpectedRedirect {
+    /// For the login at `authorization_url`, which redirects to `port` on the
+    /// loopback address of the browser's host.
+    pub fn new(authorization_url: &Url, port: u16, issuer: Option<String>) -> Result<Self> {
+        Ok(Self {
+            uri: redirect_uri(port)?,
+            state: query(authorization_url, "state")
+                .context("the authorization URL has no state")?,
+            issuer,
+        })
+    }
+
+    /// Accepts `candidate` only when it is a redirect for this login: the
+    /// redirect URI with this login's `state`, and the expected `iss` if it
+    /// has one. A refusal is accepted only under the same checks.
+    pub fn accept(&self, candidate: &str) -> Result<Redirect> {
+        check_redirect(candidate, &self.uri, &self.state, self.issuer.as_deref())
+    }
+}
+
+fn redirect_uri(port: u16) -> Result<Url> {
+    Ok(Url::parse(&format!("http://127.0.0.1:{port}/callback"))?)
 }
 
 /// A redirect that [`Login::accept`] verified belongs to this login.
@@ -489,30 +534,17 @@ pub enum Redirect {
 impl Login {
     /// Discovers the authorization server, checks it, registers mfleet as a
     /// client unless the connector names one, and builds the authorization
-    /// URL with PKCE. `redirect_uri` must be a loopback URL.
-    pub async fn start(
-        endpoint: &HttpEndpoint,
-        store: &TokenStore,
-        redirect_uri: Url,
-    ) -> Result<Self> {
-        let redactor = Redactor::new(&endpoint.secrets);
-        match Self::start_session(endpoint, store, &redirect_uri).await {
-            Ok((session, state, issuer)) => Ok(Self {
-                session,
-                redactor,
-                redirect_uri,
-                state,
-                issuer,
-            }),
-            Err(error) => Err(redactor.error(error)),
-        }
+    /// URL with PKCE. The browser is redirected to the loopback `port`.
+    ///
+    /// The login keeps an HTTP client, so [`Login::finish`] must run on the
+    /// same runtime, or at least while that runtime is still being driven.
+    pub async fn start(endpoint: &HttpEndpoint, store: &TokenStore, port: u16) -> Result<Self> {
+        Self::start_session(endpoint, store, port)
+            .await
+            .map_err(|error| Redactor::new(&endpoint.secrets).error(error))
     }
 
-    async fn start_session(
-        endpoint: &HttpEndpoint,
-        store: &TokenStore,
-        redirect_uri: &Url,
-    ) -> Result<(AuthorizationSession, String, Option<String>)> {
+    async fn start_session(endpoint: &HttpEndpoint, store: &TokenStore, port: u16) -> Result<Self> {
         ensure!(
             is_secure(&endpoint.url),
             "OAuth needs an HTTPS URL, not {}",
@@ -536,7 +568,10 @@ impl Login {
         check_resource(&probe, &endpoint.url)?;
 
         manager.set_credential_store(store.clone());
-        let mut request = AuthorizationRequest::new(redirect_uri.as_str())
+        // Shares its content with the clone, which shows the PKCE verifier.
+        let states = InMemoryStateStore::new();
+        manager.set_state_store(states.clone());
+        let mut request = AuthorizationRequest::new(redirect_uri(port)?.as_str())
             .with_client_name("mfleet")
             .with_initial_scope_selection();
         if let Some(scopes) = endpoint
@@ -559,32 +594,49 @@ impl Login {
             .await
             .map_err(|(_, error)| anyhow!(error))?;
         let url = Url::parse(session.get_authorization_url())?;
-        let state = query(&url, "state").context("the authorization URL has no state")?;
-        Ok((session, state, issuer))
+        let expected = ExpectedRedirect::new(&url, port, issuer)?;
+        let mut secrets = endpoint.secrets.clone();
+        secrets.extend(
+            states
+                .load(&expected.state)
+                .await?
+                .map(|state| state.pkce_verifier),
+        );
+        Ok(Self {
+            session,
+            secrets,
+            expected,
+        })
     }
 
     pub fn url(&self) -> &str {
         self.session.get_authorization_url()
     }
 
-    /// Accepts `candidate` only when it is a redirect for this login: the
-    /// redirect URI with this login's `state`, and the expected `iss` if it
-    /// has one. A refusal is accepted only under the same checks.
-    pub fn accept(&self, candidate: &str) -> Result<Redirect> {
-        check_redirect(
-            candidate,
-            &self.redirect_uri,
-            &self.state,
-            self.issuer.as_deref(),
-        )
+    /// The authorization server a redirect may name.
+    pub fn issuer(&self) -> Option<&str> {
+        self.expected.issuer.as_deref()
     }
 
-    /// Exchanges the code for tokens and stores them.
-    pub async fn finish(self, redirect: Redirect) -> Result<()> {
+    /// See [`ExpectedRedirect::accept`].
+    pub fn accept(&self, candidate: &str) -> Result<Redirect> {
+        self.expected.accept(candidate)
+    }
+
+    /// Exchanges the code for tokens and stores them. The authorization
+    /// server's answer may quote the request, so errors are redacted.
+    pub async fn finish(mut self, redirect: Redirect) -> Result<()> {
+        self.secrets.push(self.expected.state);
         let callback = match redirect {
             Redirect::Code(callback) => callback,
-            Redirect::Refused(message) => bail!(message),
+            Redirect::Refused(message) => {
+                bail!(Redactor::new(&self.secrets).redact(message))
+            }
         };
+        self.secrets.extend([
+            callback.code.clone(),
+            form_urlencoded::byte_serialize(callback.code.as_bytes()).collect(),
+        ]);
         self.session
             .handle_callback_with_issuer(
                 &callback.code,
@@ -594,7 +646,7 @@ impl Login {
             .await
             .context("could not exchange the authorization code for tokens")
             .map(drop)
-            .map_err(|error| self.redactor.error(error))
+            .map_err(|error| Redactor::new(&self.secrets).error(error))
     }
 }
 

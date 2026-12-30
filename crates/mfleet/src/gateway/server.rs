@@ -26,13 +26,18 @@ use axum::{
     routing::{get, post},
 };
 use ipnet::IpNet;
-use serde::Serialize;
-use tokio::{net::TcpListener, task::spawn_blocking, time::timeout};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::{net::TcpListener, runtime::Handle, task::spawn_blocking, time::timeout};
 
-use mfleet_connectors::{Connector, ConnectorMetadata, Endpoint, Transport, mcp::Shutdown};
+use mfleet_connectors::{
+    Connector, ConnectorMetadata, Endpoint, Transport, mcp::Shutdown, oauth::Login,
+};
 use mfleet_secrets::Secrets;
 
-use super::{CallRequest, MAX_REQUEST_BYTES, clients};
+use super::{
+    CallRequest, FinishLogin, LoginStarted, MAX_REQUEST_BYTES, StartLogin, clients,
+    logins::PendingLogins,
+};
 use crate::{
     cmd::{
         CliResult, Failure, ResultExt,
@@ -49,6 +54,13 @@ struct Server {
     config_dir: PathBuf,
     trusted_proxies: Vec<IpNet>,
     shutdown: Shutdown,
+    logins: PendingLogins<StartedLogin>,
+}
+
+struct StartedLogin {
+    login: Login,
+    /// The connector server's host and path, for `hide_path`.
+    address: (String, String),
 }
 
 type Shared = Arc<Server>;
@@ -65,6 +77,7 @@ pub(crate) fn serve(listen: SocketAddr, trusted_proxies: Vec<IpNet>) -> CliResul
         config_dir: operations::config_dir()?,
         trusted_proxies,
         shutdown: Shutdown::default(),
+        logins: PendingLogins::new(),
     });
     if let Err(error) = clients::check_file(&server.config_dir) {
         write_log(&format!("every request will be rejected: {error:#}"));
@@ -123,6 +136,9 @@ fn routes(server: Shared) -> Router {
         .route("/{name}/metadata", get(connector_metadata))
         .route("/{name}/tools", get(connector_tools))
         .route("/{name}/call", post(connector_call))
+        .route("/{name}/login", post(connector_login_start))
+        .route("/{name}/login/finish", post(connector_login_finish))
+        .route("/{name}/logout", post(connector_logout))
         .method_not_allowed_fallback(wrong_method);
     Router::new()
         .nest("/v1/connectors", connectors)
@@ -243,12 +259,7 @@ async fn connector_call(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     respond(server, caller, "call", name, move |server, name| {
-        // A parse error can quote the body, so it is not passed on.
-        let request: CallRequest = body
-            .ok()
-            .filter(|_| is_json(&headers))
-            .and_then(|body| serde_json::from_slice(&body).ok())
-            .ok_or_else(|| Fault::new(FaultKind::Usage, "invalid request body"))?;
+        let request: CallRequest = parse_body(&headers, body)?;
         let connector = load(server, name)?;
         // Before the secrets file is decrypted or the server is contacted.
         if connector.require_access_token {
@@ -264,6 +275,106 @@ async fn connector_call(
         })
     })
     .await
+}
+
+async fn connector_login_start(
+    State(server): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    name: Name,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let client = caller.client.clone();
+    respond(server, caller, "login_start", name, move |server, name| {
+        let StartLogin { port } = parse_body(&headers, body)?;
+        let target = open(server, name, load(server, name)?)?;
+        let login = run_login(server, operations::start_login(&target, port.get()))
+            .map_err(|failure| target_fault(&target, failure))?;
+        let id = clients::random_text()
+            .map_err(|_| Fault::new(FaultKind::Operation, "could not generate a login ID"))?;
+        let started = LoginStarted {
+            id: id.clone(),
+            url: login.url().to_owned(),
+            issuer: login.issuer().map(str::to_owned),
+        };
+        let address = match &target.endpoint {
+            Endpoint::Http(endpoint) => endpoint.redacted_host_and_path(),
+            _ => Default::default(),
+        };
+        let login = StartedLogin { login, address };
+        server
+            .logins
+            .insert(id, client, name, Instant::now(), login);
+        Ok(started)
+    })
+    .await
+}
+
+async fn connector_login_finish(
+    State(server): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    name: Name,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let client = caller.client.clone();
+    respond(server, caller, "login_finish", name, move |server, name| {
+        let FinishLogin { id, redirect } = parse_body(&headers, body)?;
+        // The connector may have been removed since the login started.
+        load(server, name)?;
+        let taken = server
+            .logins
+            .take(&id, &client, name, Instant::now(), |started| {
+                started.login.accept(&redirect)
+            });
+        let (started, redirect) = match taken {
+            Some(Ok(taken)) => taken,
+            // The reason can quote the redirect, so it is not passed on.
+            Some(Err(_)) => {
+                return Err(Fault::new(
+                    FaultKind::Usage,
+                    "the return URL does not belong to this login",
+                ));
+            }
+            None => {
+                return Err(Fault::new(
+                    FaultKind::LoginFailed,
+                    "the gateway does not have this login. It may have expired, or the gateway may have restarted.",
+                ));
+            }
+        };
+        let StartedLogin { login, address } = started;
+        run_login(server, async { Ok(login.finish(redirect).await) })
+            .map_err(|(failure, error)| Fault::classify(failure, &error, &NO_METADATA))?
+            .map_err(|error| {
+                let message = hide_path(&format!("{error:#}"), &address.0, &address.1);
+                Fault::new(FaultKind::LoginFailed, message)
+            })
+    })
+    .await
+}
+
+async fn connector_logout(
+    State(server): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    name: Name,
+) -> Response {
+    respond(server, caller, "logout", name, |server, name| {
+        let target = open(server, name, load(server, name)?)?;
+        operations::logout(&target).map_err(|failure| target_fault(&target, failure))
+    })
+    .await
+}
+
+fn parse_body<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, Fault> {
+    // A parse error can quote the body, so it is not passed on.
+    body.ok()
+        .filter(|_| is_json(headers))
+        .and_then(|body| serde_json::from_slice(&body).ok())
+        .ok_or_else(|| Fault::new(FaultKind::Usage, "invalid request body"))
 }
 
 /// Whether the content type is JSON, as axum's own extractor defines it.
@@ -325,6 +436,7 @@ fn fault_name(kind: FaultKind) -> &'static str {
         FaultKind::ConnectorNotFound => "connector_not_found",
         FaultKind::MissingSecret => "missing_secret",
         FaultKind::LoginRequired => "login_required",
+        FaultKind::LoginFailed => "login_failed",
         FaultKind::InsufficientScope => "insufficient_scope",
         FaultKind::InsufficientOauthScope => "insufficient_oauth_scope",
         FaultKind::AccessTokenRequired => "access_token_required",
@@ -377,22 +489,41 @@ fn run_operation<T>(
             // It watches the signal itself and then reaps its process.
             return running.await;
         }
-        tokio::select! {
-            biased;
-            _ = shutdown.interrupt.cancelled() => {
-                Err((Failure::Connection, anyhow!("the gateway shut down before the operation finished")))
-            }
-            result = running => result,
-        }
+        until_shutdown(&shutdown, running).await
     })
-    .map_err(|(failure, error)| {
-        let mut fault = Fault::classify(failure, &error, &target.metadata);
-        if let Endpoint::Http(endpoint) = &target.endpoint {
-            let (host, path) = endpoint.redacted_host_and_path();
-            fault.message = hide_path(&fault.message, &host, &path);
+    .map_err(|failure| target_fault(&target, failure))
+}
+
+/// Runs part of a login on this blocking-pool thread, but with the server's
+/// runtime for its connections and timers. A login keeps an HTTP client from
+/// one request to the next, and a runtime of its own would end with the first.
+///
+/// Timers panic once the server's runtime is gone. Shutdown is signalled
+/// before that and checked first, so nothing polls them by then.
+fn run_login<T>(server: &Server, operation: impl Future<Output = CliResult<T>>) -> CliResult<T> {
+    Handle::current().block_on(until_shutdown(&server.shutdown, operation))
+}
+
+async fn until_shutdown<T>(
+    shutdown: &Shutdown,
+    running: impl Future<Output = CliResult<T>>,
+) -> CliResult<T> {
+    tokio::select! {
+        biased;
+        _ = shutdown.interrupt.cancelled() => {
+            Err((Failure::Connection, anyhow!("the gateway shut down before the operation finished")))
         }
-        fault
-    })
+        result = running => result,
+    }
+}
+
+fn target_fault(target: &Target, (failure, error): (Failure, anyhow::Error)) -> Fault {
+    let mut fault = Fault::classify(failure, &error, &target.metadata);
+    if let Endpoint::Http(endpoint) = &target.endpoint {
+        let (host, path) = endpoint.redacted_host_and_path();
+        fault.message = hide_path(&fault.message, &host, &path);
+    }
+    fault
 }
 
 /// Cuts the server's URLs in an error down to their origin, and removes its

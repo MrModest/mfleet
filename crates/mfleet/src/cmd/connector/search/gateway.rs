@@ -9,7 +9,7 @@ use mfleet_connectors::cache::ToolSummary;
 
 use super::{
     CacheUse, Completed, Failure, Fix, LOGIN_REQUIRED, REFRESH_TIMEOUT, ResultExt, Shutdown,
-    metadata_command, one_line, shell_arg,
+    metadata_command, one_line,
 };
 use crate::{
     gateway::client::Remote,
@@ -88,11 +88,11 @@ pub(super) fn reason(fault: &Fault) -> String {
     }
 }
 
-/// What repairs a fault, if that is something other than `connector show`.
+/// What repairs a fault, if that is something other than `connector show` or
+/// `connector login` on this host.
 fn fix(remote: &Remote, fault: &Fault) -> Option<Fix> {
-    const THERE: &str = "Run on the gateway host";
     if let Some(command) = &fault.command {
-        return Some(Fix::new(THERE, command));
+        return Some(Fix::new("Run on the gateway host", command));
     }
     if fault.prerequisites.is_some() {
         return Some(Fix::new(
@@ -100,11 +100,5 @@ fn fix(remote: &Remote, fault: &Fault) -> Option<Fix> {
             metadata_command(&remote.name, "prerequisites"),
         ));
     }
-    (fault.kind == FaultKind::LoginRequired || fault.kind == FaultKind::InsufficientOauthScope)
-        .then(|| {
-            Fix::new(
-                THERE,
-                format!("mfleet connector login {}", shell_arg(&remote.connector)),
-            )
-        })
+    None
 }

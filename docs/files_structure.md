@@ -49,7 +49,7 @@ XDG_CACHE_HOME=~/.cache
 
 ## Notes
 
-- **Gateway:** a gateway host uses the same folders. A connector that runs on the gateway keeps its secrets, logins, grants and logs there. The client host has only its connector file, `config.yml`, the gateway token in `secrets.sops.yml`, and the cached tool list. The gateway writes its own log to stderr, not to a file.
+- **Gateway:** a gateway host uses the same folders. A connector that runs on the gateway keeps its secrets, logins, grants and logs there. The client host has only its connector file, `config.yml`, the gateway token in `secrets.sops.yml`, and the cached tool list. A login that a client host runs is stored on the gateway host too, and serves every client. Logins that are not finished are only in the gateway's memory. The gateway writes its own log to stderr, not to a file.
 - **Temporary files:** mfleet replaces the token, grant and cache files by writing a temporary file named `.tmp` plus random characters in the same folder and renaming it. One can be left behind if mfleet is killed while writing, and is safe to delete when no mfleet process is running.
 - **age key:** sops decides where to look for it. The path above is its Linux default. On macOS the default is `~/Library/Application Support/sops/age/keys.txt` unless `XDG_CONFIG_HOME` is set. `SOPS_AGE_KEY_FILE` names another file, and sops can also use other kinds of keys. OAuth logins need `secrets.sops.yml` to be encrypted with at least one age key.
 - **Programs:** mfleet runs `sops` from `PATH`, the `command` of each stdio connector, and for an OAuth login `$BROWSER`, or `xdg-open` (`open` on macOS) if that is unset. A stdio connector can read and write files of its own, which are not listed here.

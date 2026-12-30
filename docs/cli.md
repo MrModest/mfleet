@@ -298,7 +298,9 @@ connector: gmail
 | `show` | Asks the gateway for the connector's details and login state each time. The tool list may come from the cache, and then the heading gives its age. |
 | `show --metadata` | Reads the metadata from the gateway. |
 | `search` | Searches the connector next to the local ones. A gateway that fails is a problem in the output like any other. |
-| `access`, `login`, `logout` | Config error. The message gives the command to run on the gateway host. |
+| `login` | Logs the gateway in, using the browser on this host or a pasted URL. See [Log in from a client](#log-in-from-a-client). |
+| `logout` | Deletes the login on the gateway, for every client. |
+| `access` | Config error. The message gives the command to run on the gateway host. |
 
 The client caches a gateway connector's tools for a day, input schemas included. `--refresh` on `show`, `call --help` and `search` fetches them again. For local connectors, `show` and `call --help` always fetch the tools, so there `--refresh` changes nothing. While search uses a cached list that is less than a day old, it does not notice that a login on the gateway has expired.
 
@@ -311,14 +313,24 @@ error: the gateway https://mfleet.example.com did not answer in time
   The tool may have run. Check before you call it again.
 ```
 
-Errors name the connector as this host knows it. A command that must be run on the gateway host says so and uses the connector's name there:
+Errors name the connector as this host knows it. A login can be repaired from this host, so the error gives the local command:
 
 ```
 error: connector "inbox" needs authorization
-  run on the gateway host: mfleet connector login mail
+  run: mfleet connector login inbox
 ```
 
-In `search`, the reason for such a problem starts with `on the gateway:`. With `--json`, `fix` holds only the command, so check the reason for the host.
+Other repairs, such as a missing secret or a change to `auth.oauth.scopes`, belong on the gateway host. The error then says `run on the gateway host:` or `Check on the gateway host:`.
+
+In `search`, the reason for a problem on the gateway starts with `on the gateway:`. With `--json`, `fix` holds only the command. A `sops` command, or `mfleet connector show` with the connector's name on the gateway, belongs on the gateway host. `mfleet connector login` runs on this host.
+
+### Log in from a client
+
+`mfleet connector login <name>` works for a gateway connector from any client host, and it looks the same as a [local login](#oauth). It prints the authorization URL, opens the browser if it can, and takes the return URL from the browser or from the terminal. The gateway then exchanges the code and stores the tokens. One login serves every client, and `mfleet connector logout <name>` from any client removes it for all of them. As with a local login, only the user can complete it, so an agent asks the user to run the command.
+
+The gateway never opens a browser and needs no address that the browser can reach. The tokens, the PKCE verifier and the client secret stay on the gateway. The authorization URL names the connector's full `url` as its `resource`, because OAuth requires it, so do not put a token in the `url` of a connector with `auth: oauth`.
+
+A login must finish within 5 minutes. The gateway keeps unfinished logins in memory, at most 8 for each client, and drops the oldest when a client starts another. If the login has expired or the gateway has restarted, the command exits 5 and says to run it again. If the gateway's answer to the last step is lost, the command exits 4 and says that the login may have succeeded. Check with `mfleet connector show <name>` before you log in again.
 
 ### Run a gateway
 
@@ -386,7 +398,7 @@ For the same connection failures, search points to `mfleet connector show <name>
 
 Search never starts a login and never prints a token. A connector with `auth: oauth` that needs a login is a `login_required` problem: the connector has no stored tokens, the authorization server rejected its refresh token, the server answered 401, or the `url` changed since the login. Its `fix` is `mfleet connector login <name>`, which the text format prints as `Run: mfleet connector login <name>`. Only the user can complete a login, so an agent that needs this connector asks the user to run it. Search reads the login state from the token file before it trusts a cached list, so a connector that needs a login is reported even when its list is fresh. If a cached list exists, search still searches it, and the problem says `Used cached tools (N seconds old). Login is required.`, or `Used stale cached tools` when the list is over a day old. A token refresh that fails for another reason, such as an overloaded authorization server, is an `unreachable` problem, not a login problem, because a later search may succeed.
 
-When a [gateway connector](#gateway)'s server refuses to list its tools because a scope is missing, the reason names the scopes the server accepts. With `auth: oauth` on the gateway this is a `login_required` problem: check `auth.oauth.scopes` in the connector file on the gateway host, then log in again there. Without it, the credential in that file lacks the scope and no login can fix it, so it is a `config` problem.
+When a [gateway connector](#gateway)'s server refuses to list its tools because a scope is missing, the reason names the scopes the server accepts. With `auth: oauth` on the gateway this is a `login_required` problem: check `auth.oauth.scopes` in the connector file on the gateway host, then run `mfleet connector login <name>` on this host. Without it, the credential in that file lacks the scope and no login can fix it, so it is a `config` problem.
 
 Search exits 0 if at least one tool list was searched, even if it was empty, no tools matched, or some connectors failed. If no list could be searched, it exits 5 if any connector needs a login or a login with more scopes, else 4 if any connector was unreachable or failed during discovery, and 3 for configuration problems or an empty connector directory. When some lists were searched, a login problem does not change the exit code, so read the problems on stdout. A query with no words or numbers exits 2.
 
@@ -405,9 +417,9 @@ Commands print human-readable output by default. `--json` prints machine-readabl
 | 0 | Success |
 | 1 | The tool or operation reported an error, such as an MCP result with `isError: true` or `connector access` finding no tools that match the filters |
 | 2 | Usage error: bad arguments, an invalid payload, a payload over 16 MiB for a gateway connector, or `connector access` without terminal stdin and stdout |
-| 3 | Config error: a gateway that rejects this client, an invalid `config.yml`, a connector the gateway does not have, `access`, `login` or `logout` for a gateway connector, unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
-| 4 | Connector or gateway unreachable, a `call` whose connection to the gateway was lost or timed out (the tool may have run), an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
-| 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An HTTP 403 with an `insufficient_scope` challenge means the login lacks a scope the tool needs; the message lists the scopes the server accepts and, for an OAuth connector, says to check `auth.oauth.scopes` and log in again. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused or timed out. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
+| 3 | Config error: a gateway that rejects this client, an invalid `config.yml`, a connector the gateway does not have, `access` for a gateway connector, `login` or `logout` for a connector without `auth: oauth`, unknown connector, an invalid connector file (including an unknown built-in connector, a reserved header or a URL that a secret would change), an unreadable access token file, `connector access` for a connector with access tokens disabled, a stdio executable that cannot be found, an unusable stdio working directory, or a secret that cannot be read. Secret errors cover a missing secrets file, `sops` missing from `PATH`, a failed decryption (sops's error follows), and a missing or non-string key, for example `error: secret "github.token" not found in <path>`. For a missing key or file, a `run: sops <path>` line follows |
+| 4 | Connector or gateway unreachable, a `call` whose connection to the gateway was lost or timed out (the tool may have run), a `login` whose last step had no usable answer from the gateway (it may have succeeded), an answer that does not come from an mfleet gateway, an MCP protocol failure, a failed built-in connector (including an unknown built-in tool), or an OAuth token refresh that failed for a reason other than a rejected refresh token. `connector access` also exits 4 if a tool name contains a resolved credential. When a server without `auth: oauth` answers HTTP 401, or HTTP 403 without an `insufficient_scope` challenge, the message says the token may be wrong or expired |
+| 5 | Authorization required. A protected tool call needs a usable grant from `mfleet connector access <name>`. An HTTP 403 with an `insufficient_scope` challenge means the login lacks a scope the tool needs; the message lists the scopes the server accepts and, for an OAuth connector, says to check `auth.oauth.scopes` and log in again. An OAuth connector needs `mfleet connector login <name>` if it has no tokens, its refresh token was rejected, the server answered 401, or a login was refused, timed out or is no longer known to the gateway. `connector search` exits 5 only when no tool list could be searched and a connector needs a login. The problem on stdout gives the login command. |
 
 Ctrl-C exits 130 after shutting down active stdio connectors. On Unix, SIGHUP and SIGTERM use the same cleanup and exit 129 and 143, respectively. A second signal skips the grace period and kills active stdio servers before mfleet exits. `mfleet service gateway start` exits 0 after any of these signals, because that is how a service is stopped.
 
