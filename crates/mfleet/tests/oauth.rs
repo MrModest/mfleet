@@ -1600,7 +1600,9 @@ async fn a_gateway_login_takes_the_browsers_redirect() {
         let answer = http_get(&address, other).await;
         assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
     }
-    let path = format!("/callback?code=the-code&state={}", login.query["state"]);
+    let issuer = fixture.with(|auth| auth.base.clone());
+    let state = &login.query["state"];
+    let path = format!("/callback?code=the-code&state={state}&iss={issuer}");
     let answer = http_get(&address, &path).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     // stdin stays open, and mfleet must exit anyway.
