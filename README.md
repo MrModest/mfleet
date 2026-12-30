@@ -22,6 +22,8 @@ mfleet uses the first nonempty environment variable in each row, then falls back
 | State | `MFLEET_STATE_DIR` | `$XDG_STATE_HOME/mfleet` | `~/.local/state/mfleet` | OAuth tokens, connector access grants, and stdio server logs |
 | Cache | `MFLEET_CACHE_DIR` | `$XDG_CACHE_HOME/mfleet` | `~/.cache/mfleet` | Cached MCP tool lists |
 
+[Files and folders](docs/files_structure.md) shows every file as a tree.
+
 ## Configure connectors
 
 Create one file per connector in `<config dir>/connectors/`. The filename without `.yml` is the name you use on the command line.
